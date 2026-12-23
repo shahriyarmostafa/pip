@@ -90,9 +90,9 @@ body[data-state="error"] { --rim-glow: rgba(251, 113, 133, 0.88); }
   inset: 0;
   border-radius: 50%;
   padding: 2px;
-  background: linear-gradient(145deg, var(--rim-glow), rgba(255, 255, 255, 0.08));
-  box-shadow: 0 0 14px var(--rim-glow), 0 6px 18px rgba(0, 0, 0, 0.45);
-  transition: box-shadow 220ms var(--ease-out), opacity 180ms var(--ease-out);
+  background: linear-gradient(145deg, var(--rim-glow), rgba(255, 255, 255, 0.14));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  transition: opacity 180ms var(--ease-out);
   pointer-events: none;
 }
 
@@ -162,26 +162,26 @@ body[data-state="error"] .avatar-dot { background: var(--accent-rose); }
   border-radius: 999px;
   padding: 1px;
   overflow: hidden;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--border-subtle);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
   transition: box-shadow 220ms var(--ease-out);
 }
 
 body[data-state="listening"] .pill-shell {
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 14px rgba(56, 189, 248, 0.35), 0 0 0 1px rgba(56, 189, 248, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.65);
 }
 
 body[data-state="acting"] .pill-shell,
 body[data-state="done"] .pill-shell {
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 14px rgba(52, 211, 153, 0.3), 0 0 0 1px rgba(52, 211, 153, 0.52);
+  box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.62);
 }
 
 body[data-state="confirm"] .pill-shell,
 body[data-state="blocked"] .pill-shell {
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 16px rgba(251, 191, 36, 0.32), 0 0 0 1px rgba(251, 191, 36, 0.62);
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.72);
 }
 
 body[data-state="error"] .pill-shell {
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 14px rgba(251, 113, 133, 0.32), 0 0 0 1px rgba(251, 113, 133, 0.58);
+  box-shadow: inset 0 0 0 1px rgba(251, 113, 133, 0.68);
 }
 
 /* Composite-only rotating conic-gradient iridescent rim for Thinking */
@@ -447,8 +447,7 @@ body[data-state="acting"] .status-ticker {
   border-radius: 14px;
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(18px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   transform-origin: top left;
   animation: drawer-in 200ms var(--ease-drawer) both;
 }
@@ -513,13 +512,11 @@ body[data-state="acting"] .status-ticker {
   border-radius: 14px;
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(18px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .card-amber {
-  border-color: rgba(251, 191, 36, 0.45);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 18px rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.55);
 }
 
 .card-privacy {

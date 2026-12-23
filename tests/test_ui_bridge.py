@@ -212,3 +212,37 @@ def test_web_assets_are_zero_bundler_and_follow_motion_rules() -> None:
     assert "@media (hover: hover) and (pointer: fine)" in css
     assert "openrouter.ai/settings/privacy" in html
 
+
+def test_apply_winforms_transparency_sets_colorkey_and_default_bg(monkeypatch) -> None:
+    import sys
+    import types
+    from open_skydive.main import _apply_winforms_transparency
+
+    fake_color_cls = types.SimpleNamespace(
+        FromArgb=lambda a, r, g, b: ("argb", a, r, g, b),
+        Transparent=("transparent",),
+    )
+    fake_system = types.ModuleType("System")
+    fake_system.Action = lambda fn: fn
+    fake_drawing = types.ModuleType("System.Drawing")
+    fake_drawing.Color = fake_color_cls
+    monkeypatch.setitem(sys.modules, "System", fake_system)
+    monkeypatch.setitem(sys.modules, "System.Drawing", fake_drawing)
+
+    class FakeWebView:
+        DefaultBackgroundColor = None
+
+    class FakeForm:
+        InvokeRequired = False
+        BackColor = None
+        TransparencyKey = None
+        webview = FakeWebView()
+
+    form = FakeForm()
+    window = types.SimpleNamespace(native=form)
+    assert _apply_winforms_transparency(window) is True
+    assert form.BackColor == ("argb", 255, 1, 2, 3)
+    assert form.TransparencyKey == ("argb", 255, 1, 2, 3)
+    assert form.webview.DefaultBackgroundColor == ("transparent",)
+
+

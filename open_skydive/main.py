@@ -129,6 +129,33 @@ def _primary_screen_width() -> int:
     return 1920
 
 
+def _apply_winforms_transparency(window: object) -> bool:
+    """Apply WinForms TransparencyKey colorkey so the host Form is truly invisible."""
+    form = getattr(window, "native", None)
+    if form is None:
+        return False
+    try:
+        import System
+        from System.Drawing import Color
+
+        key = Color.FromArgb(255, 1, 2, 3)
+
+        def _apply() -> None:
+            form.BackColor = key
+            form.TransparencyKey = key
+            wv = getattr(form, "webview", None)
+            if wv is not None:
+                wv.DefaultBackgroundColor = Color.Transparent
+
+        if getattr(form, "InvokeRequired", False):
+            form.Invoke(System.Action(_apply))
+        else:
+            _apply()
+        return True
+    except Exception:
+        return False
+
+
 def main(base_dir: Path | None = None) -> None:
     """Launch the top-center frameless transparent WebView2 HUD."""
     from open_skydive.driver import win32_input
@@ -153,11 +180,14 @@ def main(base_dir: Path | None = None) -> None:
         y=_HUD_TOP_MARGIN,
         frameless=True,
         transparent=True,
+        shadow=False,
         on_top=True,
         easy_drag=False,
         resizable=False,
     )
     app.bridge.attach_window(window)
+    window.events.shown += lambda: _apply_winforms_transparency(window)
+    window.events.loaded += lambda: _apply_winforms_transparency(window)
     try:
         webview.start(debug=False)
     finally:
