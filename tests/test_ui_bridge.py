@@ -251,6 +251,7 @@ def test_qt_hud_translucent_and_handles_events_offscreen(tmp_path: Path, monkeyp
         assert hud._state == "idle"
         assert hud.notice_card.is_open() is True
         assert hud.size() == fixed_size
+        assert hasattr(hud, "dashboard_btn")
 
         # Non-empty normal done replies open emerald Skydive reply card
         hud.notice_card.set_open(False, immediate=True)
@@ -280,6 +281,89 @@ def test_qt_hud_translucent_and_handles_events_offscreen(tmp_path: Path, monkeyp
         hud._clock.stop_all()
         hud.tray.hide()
         hud.close()
+    finally:
+        app.tts.close()
+        app.router.close()
+        app.audit.close()
+    qt_app.processEvents()
+
+
+def test_bridge_settings_and_mic_devices_persist_to_config(tmp_path: Path) -> None:
+    bridge, agent, _audit, config_path = _make_bridge(tmp_path)
+    agent.stt.list_input_devices.return_value = [
+        {"index": None, "name": "System Default", "samplerate": 16000, "channels": 1},
+        {"index": 2, "name": "USB Mic (MME)", "samplerate": 48000, "channels": 1},
+    ]
+    events: list[dict] = []
+    bridge.set_event_sink(events.append)
+
+    devices = bridge.list_mic_devices()
+    assert len(devices) == 2
+    assert devices[1]["index"] == 2
+
+    res = bridge.update_settings(
+        {
+            "mic_device_index": 2,
+            "mic_gain": 1.8,
+            "stt_model_size": "base.en",
+            "confirm_gate_enabled": False,
+        }
+    )
+    assert res["ok"] is True
+    assert agent.config.mic_device_index == 2
+    assert agent.config.mic_gain == 1.8
+    assert agent.config.stt_model_size == "base.en"
+    assert agent.config.confirm_gate_enabled is False
+    agent.stt.configure.assert_called_once_with(device_index=2, gain=1.8, model_size="base.en")
+
+    saved = json.loads(config_path.read_text(encoding="utf-8"))
+    assert saved["mic_device_index"] == 2
+    assert saved["mic_gain"] == 1.8
+    assert saved["stt_model_size"] == "base.en"
+    assert saved["confirm_gate_enabled"] is False
+    assert any(e.get("type") == "settings" for e in events)
+
+    current = bridge.get_settings()
+    assert current["mic_device_index"] == 2
+    assert current["mic_gain"] == 1.8
+    assert current["confirm_gate_enabled"] is False
+
+
+def test_dashboard_window_offscreen_controls_all_tabs(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from open_skydive.ui.dashboard import SkydiveDashboardWindow
+
+    qt_app = QApplication.instance() or QApplication([])
+    app = build_app(base_dir=tmp_path)
+    stopped_monitor = {"called": 0}
+    orig_stop = app.bridge.stop_mic_monitor
+    app.bridge.stop_mic_monitor = lambda: (stopped_monitor.__setitem__("called", stopped_monitor["called"] + 1), orig_stop())[1]
+
+    try:
+        dash = SkydiveDashboardWindow(app)
+        assert dash.pages.count() == 5
+        assert dash.mic_combo.count() >= 1
+
+        # Cycle through all 5 tabs
+        for idx in range(5):
+            dash._select_tab(idx)
+            assert dash.pages.currentIndex() == idx
+
+        # Gain slider persists to config
+        dash.gain_slider.setValue(160)
+        assert app.config.mic_gain == 1.6
+
+        # Safety toggle persists to config
+        dash.confirm_chk.setChecked(False)
+        assert app.config.confirm_gate_enabled is False
+
+        # Live event sync updates status pill
+        dash.sync_from_event({"type": "state", "state": "thinking"})
+        assert dash.status_pill.text() == "THINKING"
+
+        dash.close()
+        assert stopped_monitor["called"] >= 1
     finally:
         app.tts.close()
         app.router.close()

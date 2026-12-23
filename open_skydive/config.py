@@ -56,6 +56,9 @@ class AppConfig:
     vision_enabled: bool = True
     tts_enabled: bool = True
     wipe_logs_on_exit: bool = False
+    mic_device_index: int | None = None
+    mic_gain: float = 1.0
+    stt_model_size: str = "tiny.en"
     active_avatar: str = "sakura"
     text_model_priority: list[str] = field(default_factory=list)
     vision_model_priority: list[str] = field(default_factory=list)

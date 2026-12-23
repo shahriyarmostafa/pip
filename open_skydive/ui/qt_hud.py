@@ -557,6 +557,14 @@ class VectorIconButton(QWidget):
         elif name == "close":
             p.drawLine(QPointF(7, 7), QPointF(17, 17))
             p.drawLine(QPointF(17, 7), QPointF(7, 17))
+        elif name == "sliders":
+            p.drawLine(QPointF(4, 7), QPointF(20, 7))
+            p.drawLine(QPointF(4, 12), QPointF(20, 12))
+            p.drawLine(QPointF(4, 17), QPointF(20, 17))
+            p.setBrush(QColor(18, 22, 32, 255))
+            p.drawEllipse(QPointF(9, 7), 2.1, 2.1)
+            p.drawEllipse(QPointF(15, 12), 2.1, 2.1)
+            p.drawEllipse(QPointF(10, 17), 2.1, 2.1)
 
 
 class AvatarOrbWidget(QWidget):
@@ -813,12 +821,12 @@ class WaveformWidget(QWidget):
 
 
 class PillBarWidget(QWidget):
-    """Apple dark obsidian glass capsule (366x42px) with real-dt conic sweep & 1:1 anchored drag."""
+    """Apple dark obsidian glass capsule (392x42px) with real-dt conic sweep & 1:1 anchored drag."""
 
     def __init__(self, clock: FrameClock, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._clock = clock
-        self.setFixedSize(382, 56)  # 366x42 pill + soft ambient shadow margin
+        self.setFixedSize(408, 56)  # 392x42 pill + soft ambient shadow margin
         self._state = "idle"
         self._angle = 0.0
         self._rim = list(_STATE_COLORS["idle"])
@@ -966,7 +974,7 @@ class SpringDrawer(QWidget):
         layout.setSpacing(0)
         layout.addWidget(card)
 
-        self.setFixedWidth(452)
+        self.setFixedWidth(478)
         self.setMaximumHeight(0)
         self.hide()
 
@@ -1021,6 +1029,7 @@ class SkydiveHudWindow(QWidget):
         self._drawer_open = False
         self._active_tab = "log"
         self._log_items: list[tuple[str, str]] = []
+        self._dashboard: Any = None
         self._clock = FrameClock(self)
 
         self.setWindowTitle("Open Skydive")
@@ -1051,7 +1060,7 @@ class SkydiveHudWindow(QWidget):
         pass
 
     def _build_ui(self, init: dict[str, Any]) -> None:
-        self.setFixedSize(468, 420)
+        self.setFixedSize(494, 420)
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 4, 8, 6)
         root.setSpacing(2)
@@ -1182,6 +1191,15 @@ class SkydiveHudWindow(QWidget):
         )
         self.budget_btn.clicked.connect(self._toggle_drawer)
         pill_layout.addWidget(self.budget_btn)
+
+        self.dashboard_btn = VectorIconButton(
+            "sliders",
+            self._clock,
+            "Open Control Center",
+            size=24,
+        )
+        self.dashboard_btn.clicked.connect(self._toggle_dashboard)
+        pill_layout.addWidget(self.dashboard_btn)
 
         self.exit_btn = VectorIconButton(
             "close",
@@ -1406,10 +1424,13 @@ class SkydiveHudWindow(QWidget):
             self.tray.setIcon(icon)
         self.tray.setToolTip("Open Skydive")
         menu = QMenu()
+        act_dash = QAction("Control Center", self)
+        act_dash.triggered.connect(self._toggle_dashboard)
         act_show = QAction("Show / Hide", self)
         act_show.triggered.connect(lambda: self.setVisible(not self.isVisible()))
         act_quit = QAction("Quit", self)
         act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_dash)
         menu.addAction(act_show)
         menu.addAction(act_quit)
         self.tray.setContextMenu(menu)
@@ -1464,6 +1485,34 @@ class SkydiveHudWindow(QWidget):
         if not icon.isNull():
             self.tray.setIcon(icon)
         self.picker_card.set_open(False)
+
+    def _apply_avatar_result(self, res: dict[str, Any]) -> None:
+        self._active_avatar = res["active_avatar"]
+        self.avatar.set_assets(res["avatars"])
+        self._highlight_active_pack()
+        icon = self.avatar.current_icon()
+        if not icon.isNull():
+            self.tray.setIcon(icon)
+
+    def _toggle_dashboard(self) -> None:
+        if self._dashboard is None:
+            from open_skydive.ui.dashboard import SkydiveDashboardWindow
+
+            self._dashboard = SkydiveDashboardWindow(
+                self._app,
+                hud_window=self,
+                on_toggle_hud=lambda: self.setVisible(not self.isVisible()),
+                on_recenter_hud=self._position_top_center,
+                on_avatar_changed=self._apply_avatar_result,
+                on_quit=self._quit_app,
+            )
+        if self._dashboard.isVisible():
+            self._dashboard.hide()
+        else:
+            self._dashboard._load_state_into_ui()
+            self._dashboard.show()
+            self._dashboard.raise_()
+            self._dashboard.activateWindow()
 
     def _submit_goal(self) -> None:
         text = self.goal_input.text().strip()
@@ -1649,8 +1698,23 @@ class SkydiveHudWindow(QWidget):
             elif not evt.get("aborted") and msg and msg.strip().lower() != "done":
                 self._show_notice("emerald", "Skydive", msg)
             self._set_state("idle" if (evt.get("aborted") or evt.get("ask_user")) else "done")
+        elif etype == "settings":
+            s = evt.get("settings") or {}
+            if "text_only" in s:
+                self._text_only = bool(s["text_only"])
+                self.text_btn.setChecked(self._text_only)
+            if "muted" in s:
+                self._muted = bool(s["muted"])
+                self.mute_btn.setChecked(self._muted)
+                self.mute_btn.set_icon("muted" if self._muted else "speaker")
+        if self._dashboard is not None:
+            self._dashboard.sync_from_event(evt)
 
     def _quit_app(self) -> None:
+        if self._dashboard is not None:
+            self._dashboard.hide()
+            self._dashboard.close()
+        self._bridge.stop_mic_monitor()
         self._clock.stop_all()
         self.tray.hide()
         self._app.agent.stop()

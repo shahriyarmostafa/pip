@@ -71,7 +71,11 @@ def build_app(base_dir: Path | None = None) -> AppContainer:
     audit = AuditLogger(root / "logs" / "audit.jsonl", shield, wipe_on_exit=config.wipe_logs_on_exit)
     router = OpenRouterClient(config, api_key, state_dir, audit=audit)
     tts = OfflineTTS(enabled=config.tts_enabled)
-    stt = OptionalVoiceSTT()
+    stt = OptionalVoiceSTT(
+        model_size=config.stt_model_size,
+        device_index=config.mic_device_index,
+        gain=config.mic_gain,
+    )
     overlay = TargetOverlay()
     driver = WindowsDriver(on_before_pointer=overlay.pulse, init_dpi=False)
 

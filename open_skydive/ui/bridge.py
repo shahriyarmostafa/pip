@@ -247,6 +247,192 @@ class HudBridge:
         except Exception:
             return 0.0
 
+    def list_mic_devices(self) -> list[dict[str, Any]]:
+        """List available microphone input devices for the Control Center."""
+        stt = getattr(self._agent, "stt", None)
+        if stt is None or not hasattr(stt, "list_input_devices"):
+            return [{"index": None, "name": "System Default", "samplerate": 16000, "channels": 1}]
+        try:
+            return list(stt.list_input_devices())
+        except Exception:
+            return [{"index": None, "name": "System Default", "samplerate": 16000, "channels": 1}]
+
+    def start_mic_monitor(self) -> dict[str, Any]:
+        """Start lightweight mic level monitoring without buffering audio."""
+        stt = getattr(self._agent, "stt", None)
+        if stt is None or not stt.available():
+            return {"ok": False, "error": _VOICE_MISSING_MSG}
+        try:
+            stt.start_monitor()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc) or _VOICE_MISSING_MSG}
+        return {"ok": True}
+
+    def stop_mic_monitor(self) -> dict[str, Any]:
+        """Stop live mic level monitoring if active."""
+        stt = getattr(self._agent, "stt", None)
+        if stt is not None and hasattr(stt, "stop_monitor"):
+            try:
+                stt.stop_monitor()
+            except Exception:
+                pass
+        return {"ok": True}
+
+    def get_monitor_level(self) -> float:
+        """Return normalized live monitor RMS level in [0.0, 1.0]."""
+        stt = getattr(self._agent, "stt", None)
+        if stt is None or not hasattr(stt, "monitor_level"):
+            return 0.0
+        try:
+            return max(0.0, min(1.0, float(stt.monitor_level())))
+        except Exception:
+            return 0.0
+
+    def test_tts(self, text: str = "Open Skydive voice check. Everything is ready.") -> dict[str, Any]:
+        """Speak a short offline voice test line via local SAPI5 TTS."""
+        tts = getattr(self._agent, "tts", None)
+        if tts is None:
+            return {"ok": False, "error": "TTS engine unavailable."}
+        try:
+            tts.speak(text)
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def get_model_catalog(self, force_refresh: bool = False) -> dict[str, Any]:
+        """Return free OpenRouter text and vision model pools."""
+        router = getattr(self._agent, "router", None)
+        if router is None or not hasattr(router, "refresh_catalog"):
+            return {"ok": False, "error": "Router unavailable.", "text_models": [], "vision_models": []}
+        try:
+            text_free, vision_free = router.refresh_catalog(force=bool(force_refresh))
+            return {
+                "ok": True,
+                "text_models": list(text_free),
+                "vision_models": list(vision_free),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "text_models": [], "vision_models": []}
+
+    def get_settings(self) -> dict[str, Any]:
+        """Return current runtime settings and budget snapshot for the Control Center."""
+        cfg = self._agent.config
+        count, limit = self._budget_snapshot()
+        return {
+            "mic_device_index": getattr(cfg, "mic_device_index", None),
+            "mic_gain": float(getattr(cfg, "mic_gain", 1.0)),
+            "stt_model_size": str(getattr(cfg, "stt_model_size", "tiny.en")),
+            "text_only": self._text_only,
+            "muted": self._muted,
+            "confirm_gate_enabled": bool(getattr(cfg, "confirm_gate_enabled", True)),
+            "vision_enabled": bool(getattr(cfg, "vision_enabled", True)),
+            "wipe_logs_on_exit": bool(getattr(cfg, "wipe_logs_on_exit", False)),
+            "daily_request_limit": int(getattr(cfg, "daily_request_limit", 50)),
+            "max_calls_per_task": int(getattr(cfg, "max_calls_per_task", 8)),
+            "session_turn_limit": int(getattr(cfg, "session_turn_limit", 5)),
+            "active_avatar": self._active_avatar,
+            "text_model_priority": list(getattr(cfg, "text_model_priority", [])),
+            "vision_model_priority": list(getattr(cfg, "vision_model_priority", [])),
+            "blocked_processes": list(getattr(cfg, "blocked_processes", [])),
+            "blocked_window_titles": list(getattr(cfg, "blocked_window_titles", [])),
+            "count": count,
+            "limit": limit,
+        }
+
+    def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Validate, apply, persist, and broadcast Control Center setting updates."""
+        if not isinstance(updates, dict):
+            raise ValueError("Settings updates must be a dict")
+
+        cfg = self._agent.config
+        stt = getattr(self._agent, "stt", None)
+        persist: dict[str, Any] = {}
+        stt_kwargs: dict[str, Any] = {}
+
+        if "mic_device_index" in updates:
+            val = updates["mic_device_index"]
+            idx = None if val is None else int(val)
+            cfg.mic_device_index = idx
+            persist["mic_device_index"] = idx
+            stt_kwargs["device_index"] = idx
+
+        if "mic_gain" in updates:
+            gain = max(0.2, min(4.0, round(float(updates["mic_gain"]), 2)))
+            cfg.mic_gain = gain
+            persist["mic_gain"] = gain
+            stt_kwargs["gain"] = gain
+
+        if "stt_model_size" in updates:
+            model_size = str(updates["stt_model_size"]).strip()
+            if model_size:
+                cfg.stt_model_size = model_size
+                persist["stt_model_size"] = model_size
+                stt_kwargs["model_size"] = model_size
+
+        if stt_kwargs and stt is not None and hasattr(stt, "configure"):
+            stt.configure(**stt_kwargs)
+
+        if "text_only" in updates:
+            self._text_only = bool(updates["text_only"])
+            self._agent.set_text_only(self._text_only)
+
+        if "muted" in updates:
+            self._muted = bool(updates["muted"])
+            cfg.tts_enabled = not self._muted
+            persist["tts_enabled"] = cfg.tts_enabled
+            self._agent.set_muted(self._muted)
+
+        if "confirm_gate_enabled" in updates:
+            cfg.confirm_gate_enabled = bool(updates["confirm_gate_enabled"])
+            persist["confirm_gate_enabled"] = cfg.confirm_gate_enabled
+
+        if "vision_enabled" in updates:
+            cfg.vision_enabled = bool(updates["vision_enabled"])
+            persist["vision_enabled"] = cfg.vision_enabled
+
+        if "wipe_logs_on_exit" in updates:
+            wipe = bool(updates["wipe_logs_on_exit"])
+            cfg.wipe_logs_on_exit = wipe
+            persist["wipe_logs_on_exit"] = wipe
+            if hasattr(self._audit, "_wipe_on_exit"):
+                self._audit._wipe_on_exit = wipe
+
+        if "daily_request_limit" in updates:
+            lim = max(1, min(1000, int(updates["daily_request_limit"])))
+            cfg.daily_request_limit = lim
+            persist["daily_request_limit"] = lim
+            budget = getattr(self._agent.router, "budget", None)
+            if budget is not None:
+                budget.daily_limit = lim
+
+        if "max_calls_per_task" in updates:
+            mc = max(1, min(50, int(updates["max_calls_per_task"])))
+            cfg.max_calls_per_task = mc
+            persist["max_calls_per_task"] = mc
+
+        if "session_turn_limit" in updates:
+            st = max(0, min(30, int(updates["session_turn_limit"])))
+            cfg.session_turn_limit = st
+            persist["session_turn_limit"] = st
+
+        if "text_model_priority" in updates and isinstance(updates["text_model_priority"], list):
+            clean = [str(m).strip() for m in updates["text_model_priority"] if str(m).strip()]
+            cfg.text_model_priority = clean
+            persist["text_model_priority"] = clean
+
+        if "vision_model_priority" in updates and isinstance(updates["vision_model_priority"], list):
+            clean = [str(m).strip() for m in updates["vision_model_priority"] if str(m).strip()]
+            cfg.vision_model_priority = clean
+            persist["vision_model_priority"] = clean
+
+        if persist:
+            _update_json_file(self._config_path, persist)
+
+        settings = self.get_settings()
+        count, limit = self._budget_snapshot()
+        self.push_event({"type": "settings", "settings": settings, "count": count, "limit": limit})
+        return {"ok": True, "settings": settings}
+
     def mic_stop(self) -> dict[str, Any]:
         """Stop recording and transcribe draft text on a background thread."""
         if not self._recording:
