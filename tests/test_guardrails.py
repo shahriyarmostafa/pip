@@ -53,3 +53,20 @@ def test_benign_open_app_without_args_passes():
     assert evaluate_batch([Action(type="open_app", app="notepad.exe")], [], False).requires_confirm is False
     assert evaluate_batch([Action(type="open_app", app='"C:\\Program Files\\App\\app.exe"')], [], False).requires_confirm is False
 
+
+def test_shell_script_extensions_and_env_var_shells_require_confirm():
+    for app in (
+        "C:\\temp\\payload.ps1",
+        "setup.bat",
+        "runner.cmd",
+        "legacy.com",
+        "script.vbs",
+        "dropper.js",
+        "evil.hta",
+        "%COMSPEC%",
+        "%SystemRoot%\\System32\\cmd.exe",
+    ):
+        res = evaluate_batch([Action(type="open_app", app=app)], [], False, confirm_gate_enabled=False)
+        assert res.requires_confirm is True, f"Expected confirm for {app}"
+        assert res.reasons
+

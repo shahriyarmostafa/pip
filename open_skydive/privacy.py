@@ -22,7 +22,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _ENV_SECRET_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS)[A-Z0-9_]*)(\s*=\s*)(\S+)"
+    r'(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS)[A-Z0-9_]*)(\s*=\s*)(?:"[^"]*"|\'[^\']*\'|[^\s]+)'
 )
 
 

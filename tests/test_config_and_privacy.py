@@ -119,3 +119,15 @@ def test_audit_logger_redacts_and_wipes_on_exit(tmp_path: Path):
     logger.close()
     assert not log_path.exists()
 
+
+def test_privacy_shield_scrubs_quoted_env_secrets_with_spaces(tmp_path: Path):
+    shield = PrivacyShield(load_config(tmp_path))
+    raw = 'API_SECRET="my secret value" DB_PASS=\'another secret value\'\nNORMAL=ok'
+    cleaned = shield.redact_text(raw)
+    assert "my secret value" not in cleaned
+    assert "secret value" not in cleaned
+    assert "another secret value" not in cleaned
+    assert "API_SECRET=[REDACTED]" in cleaned
+    assert "DB_PASS=[REDACTED]" in cleaned
+    assert "NORMAL=ok" in cleaned
+

@@ -9,6 +9,8 @@ from pathlib import Path
 from open_skydive.models import Action, GuardrailDecision, UIElement
 
 _SHELL_EXECUTABLES = frozenset({"cmd", "powershell", "pwsh", "wt", "bash", "wsl", "regedit"})
+_SCRIPT_EXTENSIONS = frozenset({".ps1", ".bat", ".cmd", ".com", ".vbs", ".js", ".hta"})
+_ENV_VAR_REF_RE = re.compile(r"%[^%\s]+%")
 
 _DANGEROUS_HOTKEYS: tuple[frozenset[str], ...] = (
     frozenset({"win", "r"}),
@@ -53,13 +55,18 @@ def _check_open_app(app: str | None) -> str | None:
         return None
     if any(token in raw for token in ("&", "|", ";", "`", "$(")):
         return f"Shell metacharacters in app launch require confirmation: {raw}"
+    if _ENV_VAR_REF_RE.search(raw):
+        return f"Environment variable reference in app launch requires confirmation: {raw}"
     try:
         parts = shlex.split(raw, posix=False)
     except ValueError:
         return f"Malformed app launch command requires confirmation: {raw}"
     if not parts:
         return None
-    exe_name = Path(parts[0].strip("\"'")).name.lower()
+    exe_path = Path(parts[0].strip("\"'"))
+    exe_name = exe_path.name.lower()
+    if exe_path.suffix.lower() in _SCRIPT_EXTENSIONS:
+        return f"Script launch requires confirmation: {raw}"
     stem = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
     if stem in _SHELL_EXECUTABLES:
         return f"Shell or registry launch requires confirmation: {raw}"
