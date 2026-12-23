@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -124,6 +125,7 @@ _MOD_FLAGS: dict[str, int] = {
 }
 
 _ULONG_PTR = wintypes.WPARAM
+logger = logging.getLogger(__name__)
 _dpi_lock = threading.Lock()
 _dpi_initialized = False
 
@@ -412,38 +414,62 @@ class KillSwitch:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
+        self._stop_event: threading.Event | None = None
 
     def arm(self, callback: Callable[[], None], hotkey: str = "F12") -> None:
         """Register the global hotkey until disarm() is called."""
         self.disarm()
         mods, vk = _parse_hotkey_spec(hotkey)
         ready = threading.Event()
+        stop_event = threading.Event()
         with self._lock:
             def _run() -> None:
+                this_thread = threading.current_thread()
                 user32 = _user32()
                 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 kernel32.GetCurrentThreadId.argtypes = ()
                 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
                 tid = int(kernel32.GetCurrentThreadId())
-                with self._lock:
-                    self._thread_id = tid
                 msg = wintypes.MSG()
-                user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
-                registered = bool(user32.RegisterHotKey(None, _KILL_SWITCH_HOTKEY_ID, mods, vk))
-                ready.set()
-                if not registered:
-                    return
+                registered = False
                 try:
-                    while True:
+                    # Ensure the thread message queue exists before publishing tid for WM_QUIT.
+                    user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+                    with self._lock:
+                        if stop_event.is_set():
+                            return
+                        if self._stop_event is stop_event:
+                            self._thread_id = tid
+                    if stop_event.is_set():
+                        return
+                    registered = bool(user32.RegisterHotKey(None, _KILL_SWITCH_HOTKEY_ID, mods, vk))
+                    if not registered:
+                        logger.warning(
+                            "Failed to register kill-switch hotkey %s (winerror=%s)",
+                            hotkey,
+                            ctypes.get_last_error(),
+                        )
+                        return
+                    ready.set()
+                    while not stop_event.is_set():
                         res = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                         if res <= 0:
                             break
                         if msg.message == WM_HOTKEY and msg.wParam == _KILL_SWITCH_HOTKEY_ID:
                             callback()
                 finally:
-                    user32.UnregisterHotKey(None, _KILL_SWITCH_HOTKEY_ID)
+                    ready.set()
+                    if registered:
+                        user32.UnregisterHotKey(None, _KILL_SWITCH_HOTKEY_ID)
+                    with self._lock:
+                        if self._stop_event is stop_event:
+                            self._stop_event = None
+                        if self._thread is this_thread:
+                            self._thread = None
+                            self._thread_id = None
 
             thread = threading.Thread(target=_run, name="skydive-kill-switch", daemon=True)
+            self._stop_event = stop_event
             self._thread = thread
             thread.start()
         ready.wait(timeout=1.0)
@@ -453,10 +479,20 @@ class KillSwitch:
         with self._lock:
             thread = self._thread
             tid = self._thread_id
+            stop_event = self._stop_event
             self._thread = None
             self._thread_id = None
-        if tid is not None:
+            self._stop_event = None
+        if stop_event is not None:
+            stop_event.set()
+        if tid is not None and thread is not None and thread.is_alive():
             user32 = _user32()
-            user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+            posted = bool(user32.PostThreadMessageW(tid, WM_QUIT, 0, 0))
+            if not posted:
+                logger.warning(
+                    "PostThreadMessageW(WM_QUIT) failed for kill-switch thread %s (winerror=%s)",
+                    tid,
+                    ctypes.get_last_error(),
+                )
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=1.0)

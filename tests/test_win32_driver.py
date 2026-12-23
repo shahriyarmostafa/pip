@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
 from PIL import Image
 
+from open_skydive.driver import win32_uia
 from open_skydive.driver.base import PlatformDriver
 from open_skydive.driver.win32_capture import compute_image_hash, downscale_and_encode_som
 from open_skydive.driver.win32_input import (
+    KillSwitch,
     normalize_virtual_desktop_coords,
     parse_hotkey_vks,
 )
@@ -145,3 +149,93 @@ def test_windows_driver_observe_skips_capture_when_not_requested():
     assert obs.image_jpeg is None
     assert obs.elements == [fake_el]
     mock_cap.assert_not_called()
+
+
+def test_kill_switch_early_disarm_skips_register_and_clears_thread_id():
+    ks = KillSwitch()
+    entered_peek = threading.Event()
+    release_peek = threading.Event()
+
+    fake_user32 = MagicMock()
+
+    def _peek(*_args):
+        entered_peek.set()
+        release_peek.wait(timeout=2.0)
+        return 0
+
+    fake_user32.PeekMessageW.side_effect = _peek
+    fake_user32.RegisterHotKey.return_value = 1
+
+    with patch("open_skydive.driver.win32_input._user32", return_value=fake_user32):
+        arm_thread = threading.Thread(target=ks.arm, args=(lambda: None, "F12"))
+        arm_thread.start()
+        assert entered_peek.wait(timeout=2.0)
+        # Disarm before PeekMessageW returns and before RegisterHotKey runs
+        ks.disarm()
+        release_peek.set()
+        arm_thread.join(timeout=2.0)
+
+    fake_user32.PostThreadMessageW.assert_not_called()
+    fake_user32.RegisterHotKey.assert_not_called()
+    assert ks._thread_id is None
+    assert ks._thread is None
+
+
+def test_kill_switch_logs_warning_and_clears_thread_id_on_register_failure(caplog):
+    ks = KillSwitch()
+    fake_user32 = MagicMock()
+    fake_user32.PeekMessageW.return_value = 0
+    fake_user32.RegisterHotKey.return_value = 0
+
+    with (
+        caplog.at_level(logging.WARNING, logger="open_skydive.driver.win32_input"),
+        patch("open_skydive.driver.win32_input._user32", return_value=fake_user32),
+    ):
+        ks.arm(lambda: None, "F12")
+        if ks._thread is not None:
+            ks._thread.join(timeout=2.0)
+
+    fake_user32.RegisterHotKey.assert_called_once()
+    fake_user32.UnregisterHotKey.assert_not_called()
+    assert ks._thread_id is None
+    assert ks._thread is None
+    assert any("F12" in rec.message for rec in caplog.records)
+
+
+def test_extract_interactive_elements_fails_closed_when_is_password_raises():
+    class _BrokenRect:
+        left, top, right, bottom = 10, 10, 120, 40
+
+    class _FlakyEdit:
+        IsOffscreen = False
+        ControlTypeName = "EditControl"
+        Name = "Secret"
+        BoundingRectangle = _BrokenRect()
+        IsEnabled = True
+        HasKeyboardFocus = False
+        get_value_called = False
+
+        @property
+        def IsPassword(self):
+            raise RuntimeError("COM error")
+
+        def GetValuePattern(self):
+            self.get_value_called = True
+            return MagicMock(Value="super-secret-value")
+
+        def GetChildren(self):
+            return []
+
+    flaky = _FlakyEdit()
+    fake_auto = MagicMock()
+    fake_auto.UIAutomationInitializerInThread.return_value.__enter__ = lambda _s: None
+    fake_auto.UIAutomationInitializerInThread.return_value.__exit__ = lambda *_a: False
+    fake_auto.ControlFromHandle.return_value = flaky
+
+    with patch.dict("sys.modules", {"uiautomation": fake_auto}):
+        elements = win32_uia.extract_interactive_elements(12345, max_nodes=10)
+
+    assert len(elements) == 1
+    assert elements[0].is_password is True
+    assert elements[0].value == ""
+    assert flaky.get_value_called is False

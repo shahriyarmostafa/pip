@@ -277,7 +277,7 @@ def extract_interactive_elements(hwnd: int, max_nodes: int = 120) -> list[UIElem
                     try:
                         is_password = bool(getattr(ctrl, "IsPassword", False))
                     except Exception:
-                        is_password = False
+                        is_password = True
                     value = _safe_control_value(ctrl, ctrl_type, is_password)
                     role = ctrl_type[:-7] if ctrl_type.endswith("Control") else ctrl_type
                     results.append(
