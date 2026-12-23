@@ -231,6 +231,22 @@ class HudBridge:
         self.push_event({"type": "state", "state": HudState.LISTENING.value})
         return {"ok": True}
 
+    def is_recording(self) -> bool:
+        """Return True while the microphone is actively recording."""
+        return bool(self._recording)
+
+    def get_mic_level(self) -> float:
+        """Return normalized live microphone RMS level in [0.0, 1.0]."""
+        if not self._recording:
+            return 0.0
+        stt = getattr(self._agent, "stt", None)
+        if stt is None or not hasattr(stt, "current_level"):
+            return 0.0
+        try:
+            return max(0.0, min(1.0, float(stt.current_level())))
+        except Exception:
+            return 0.0
+
     def mic_stop(self) -> dict[str, Any]:
         """Stop recording and transcribe draft text on a background thread."""
         if not self._recording:
@@ -242,12 +258,21 @@ class HudBridge:
             return {"ok": False, "error": _VOICE_MISSING_MSG}
         self._recording = False
         self.push_event({"type": "state", "state": HudState.THINKING.value})
+        status_msg = "Loading voice model…" if getattr(stt, "_model", None) is None else "Transcribing…"
+        self.push_event({"type": "step", "action": "voice", "message": status_msg})
 
         def _transcribe() -> None:
             try:
                 transcript = stt.stop_and_transcribe()
                 if transcript:
                     self.push_event({"type": "draft", "text": transcript})
+                else:
+                    self.push_event(
+                        {
+                            "type": "error",
+                            "message": "Didn't catch that — try speaking a bit louder or check your mic.",
+                        }
+                    )
             except Exception as exc:
                 self.push_event({"type": "error", "message": str(exc)})
             finally:

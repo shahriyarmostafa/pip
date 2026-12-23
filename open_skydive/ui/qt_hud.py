@@ -65,6 +65,7 @@ _STATE_COLORS: dict[str, tuple[float, float, float, float]] = {
 _CARD_ACCENTS: dict[str, tuple[int, int, int, int]] = {
     "neutral": (255, 255, 255, 42),
     "cyan": (56, 189, 248, 128),
+    "emerald": (52, 211, 153, 140),
     "amber": (251, 191, 36, 150),
     "rose": (251, 113, 133, 142),
 }
@@ -89,6 +90,14 @@ QLabel#muted {
 QLabel#badgeCyan {
     color: #7dd3fc;
     background-color: rgba(56, 189, 248, 38);
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+}
+QLabel#badgeEmerald {
+    color: #6ee7b7;
+    background-color: rgba(52, 211, 153, 38);
     border-radius: 9px;
     padding: 2px 8px;
     font-size: 10.5px;
@@ -471,7 +480,10 @@ class VectorIconButton(QWidget):
             p.drawEllipse(bg_rect)
         elif self._hover.value > 0.01:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 255, 255, int(28 * self._hover.value)))
+            if self._icon == "close":
+                p.setBrush(QColor(251, 113, 133, int(48 * self._hover.value)))
+            else:
+                p.setBrush(QColor(255, 255, 255, int(28 * self._hover.value)))
             p.drawEllipse(bg_rect)
 
         # Icon stroke color.
@@ -479,6 +491,14 @@ class VectorIconButton(QWidget):
             fg = QColor("#ffffff")
         elif self._checked:
             fg = self._accent.lighter(120)
+        elif self._icon == "close" and self._hover.value > 0.05:
+            t = self._hover.value
+            fg = QColor(
+                int(232 + (253 - 232) * t),
+                int(238 + (164 - 238) * t),
+                int(250 + (175 - 250) * t),
+                int(195 + 60 * t),
+            )
         else:
             alpha = int(195 + self._hover.value * 55)
             fg = QColor(232, 238, 250, alpha)
@@ -534,6 +554,9 @@ class VectorIconButton(QWidget):
             p.drawPath(poly)
             p.drawLine(QPointF(16.5, 9.5), QPointF(21.5, 14.5))
             p.drawLine(QPointF(21.5, 9.5), QPointF(16.5, 14.5))
+        elif name == "close":
+            p.drawLine(QPointF(7, 7), QPointF(17, 17))
+            p.drawLine(QPointF(17, 7), QPointF(7, 17))
 
 
 class AvatarOrbWidget(QWidget):
@@ -726,11 +749,17 @@ class AvatarOrbWidget(QWidget):
 
 
 class WaveformWidget(QWidget):
-    """Real-dt exponentially smoothed 60-120fps cyan audio waveform."""
+    """Real-dt exponentially smoothed 60-120fps cyan audio waveform driven by live mic RMS."""
 
-    def __init__(self, clock: FrameClock, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        clock: FrameClock,
+        level_provider: Callable[[], float] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._clock = clock
+        self._level_provider = level_provider
         self._active = False
         self._phase = 0.0
         self._bars = [4.0] * 14
@@ -745,12 +774,19 @@ class WaveformWidget(QWidget):
             return False
         self._phase += dt * 7.2
         k = 1.0 - math.exp(-dt * 16.0)
+        lvl = 0.5
+        if self._level_provider is not None:
+            try:
+                lvl = max(0.0, min(1.0, float(self._level_provider())))
+            except Exception:
+                lvl = 0.5
+        amp = 0.28 + 0.72 * lvl
         for i in range(len(self._bars)):
-            tgt = (
-                4.5
-                + abs(math.sin(self._phase + i * 0.54)) * 9.5
+            wave = (
+                abs(math.sin(self._phase + i * 0.54)) * 9.5
                 + abs(math.cos(self._phase * 0.68 - i * 0.34)) * 4.5
             )
+            tgt = 4.2 + wave * amp
             self._bars[i] += (min(19.0, tgt) - self._bars[i]) * k
         self.update()
         return True
@@ -777,21 +813,19 @@ class WaveformWidget(QWidget):
 
 
 class PillBarWidget(QWidget):
-    """Apple dark obsidian glass capsule (348x42px) with real-dt conic sweep & 1:1 drag."""
-
-    drag_delta = Signal(QPoint)
+    """Apple dark obsidian glass capsule (366x42px) with real-dt conic sweep & 1:1 anchored drag."""
 
     def __init__(self, clock: FrameClock, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._clock = clock
-        self.setFixedSize(360, 56)  # 344x42 pill + soft ambient shadow margin
+        self.setFixedSize(382, 56)  # 366x42 pill + soft ambient shadow margin
         self._state = "idle"
         self._angle = 0.0
         self._rim = list(_STATE_COLORS["idle"])
         self._rim_target = _STATE_COLORS["idle"]
         self._spin_opacity = Spring(0.0, damping=1.0, response=0.22, precision=0.005)
         self._dragging = False
-        self._drag_origin = QPoint()
+        self._drag_offset = QPoint()
 
     def set_state(self, state: str) -> None:
         self._state = state
@@ -812,17 +846,14 @@ class PillBarWidget(QWidget):
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
-            self._drag_origin = event.globalPosition().toPoint()
+            self._drag_offset = event.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
         if self._dragging:
-            now = event.globalPosition().toPoint()
-            delta = now - self._drag_origin
-            self._drag_origin = now
-            self.drag_delta.emit(delta)
+            self.window().move(event.globalPosition().toPoint() - self._drag_offset)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -928,14 +959,14 @@ class SpringDrawer(QWidget):
         self._clock = clock
         self._on_resize = on_resize
         self._open = False
-        self._height = Spring(0.0, damping=1.0, response=0.26, precision=0.5)
+        self._height = Spring(0.0, damping=1.0, response=0.22, precision=0.5)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(card)
 
-        self.setFixedWidth(432)
+        self.setFixedWidth(452)
         self.setMaximumHeight(0)
         self.hide()
 
@@ -990,7 +1021,6 @@ class SkydiveHudWindow(QWidget):
         self._drawer_open = False
         self._active_tab = "log"
         self._log_items: list[tuple[str, str]] = []
-        self._mic_held = False
         self._clock = FrameClock(self)
 
         self.setWindowTitle("Open Skydive")
@@ -1017,13 +1047,14 @@ class SkydiveHudWindow(QWidget):
         self._position_top_center()
 
     def _relayout(self) -> None:
-        self.adjustSize()
+        # Fixed transparent canvas: never resize the Win32 layered HWND during animation.
+        pass
 
     def _build_ui(self, init: dict[str, Any]) -> None:
+        self.setFixedSize(468, 420)
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 4, 6, 6)
+        root.setContentsMargins(8, 4, 8, 6)
         root.setSpacing(2)
-        root.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
 
         # Top row: Rock-steady Avatar Orb + Obsidian Glass Pill
         top_row = QHBoxLayout()
@@ -1037,14 +1068,19 @@ class SkydiveHudWindow(QWidget):
         top_row.addWidget(self.avatar)
 
         self.pill = PillBarWidget(self._clock)
-        self.pill.drag_delta.connect(self._move_by)
         pill_layout = QHBoxLayout(self.pill)
-        pill_layout.setContentsMargins(18, 7, 15, 7)
+        pill_layout.setContentsMargins(18, 7, 14, 7)
         pill_layout.setSpacing(4)
 
-        self.mic_btn = VectorIconButton("mic", self._clock, "Hold to talk (push-to-talk)", size=26)
-        self.mic_btn.pressed.connect(self._on_mic_down)
-        self.mic_btn.released.connect(self._on_mic_up)
+        self.mic_btn = VectorIconButton(
+            "mic",
+            self._clock,
+            "Click to talk / click again to stop",
+            checkable=True,
+            size=26,
+            accent="#38bdf8",
+        )
+        self.mic_btn.clicked.connect(self._on_mic_toggle)
         pill_layout.addWidget(self.mic_btn)
 
         # Center stack: input | waveform | ticker
@@ -1071,7 +1107,7 @@ class SkydiveHudWindow(QWidget):
         self.goal_input.textChanged.connect(self._sync_primary_btn)
         self.center_stack.addWidget(self.goal_input)
 
-        self.waveform = WaveformWidget(self._clock)
+        self.waveform = WaveformWidget(self._clock, level_provider=self._bridge.get_mic_level)
         self.center_stack.addWidget(self.waveform)
 
         self.ticker = QLabel("Thinking…")
@@ -1146,6 +1182,16 @@ class SkydiveHudWindow(QWidget):
         )
         self.budget_btn.clicked.connect(self._toggle_drawer)
         pill_layout.addWidget(self.budget_btn)
+
+        self.exit_btn = VectorIconButton(
+            "close",
+            self._clock,
+            "Quit Open Skydive",
+            size=24,
+            accent="#fb7185",
+        )
+        self.exit_btn.clicked.connect(self._quit_app)
+        pill_layout.addWidget(self.exit_btn)
 
         top_row.addWidget(self.pill)
         root.addLayout(top_row)
@@ -1309,6 +1355,7 @@ class SkydiveHudWindow(QWidget):
         dv.addWidget(self.scroll)
         self.drawer_card = SpringDrawer(drawer_inner, self._clock, self._relayout)
         root.addWidget(self.drawer_card)
+        root.addStretch(1)
 
         self._relayout()
 
@@ -1384,6 +1431,8 @@ class SkydiveHudWindow(QWidget):
         self.avatar.set_state(self._state)
         self.pill.set_state(self._state)
         self.waveform.set_active(self._state == "listening")
+        if self._state != "listening":
+            self.mic_btn.setChecked(False)
 
         if self._state == "listening":
             self.center_stack.setCurrentWidget(self.waveform)
@@ -1425,17 +1474,13 @@ class SkydiveHudWindow(QWidget):
         self._append_log("goal", text)
         self._bridge.submit_goal(text)
 
-    def _on_mic_down(self) -> None:
-        if self._mic_held:
-            return
-        self._mic_held = True
-        self._bridge.mic_start()
-
-    def _on_mic_up(self) -> None:
-        if not self._mic_held:
-            return
-        self._mic_held = False
-        self._bridge.mic_stop()
+    def _on_mic_toggle(self) -> None:
+        if self._bridge.is_recording():
+            self._bridge.mic_stop()
+            self.mic_btn.setChecked(False)
+        else:
+            res = self._bridge.mic_start()
+            self.mic_btn.setChecked(bool(res.get("ok")))
 
     def _on_toggle_text_only(self) -> None:
         res = self._bridge.toggle_text_only()
@@ -1536,8 +1581,14 @@ class SkydiveHudWindow(QWidget):
         self.scroll_layout.addStretch()
 
     def _show_notice(self, kind: str, badge: str, message: str) -> None:
-        self._notice_inner.set_accent("amber" if kind == "amber" else "rose")
-        self.notice_badge.setObjectName("badgeAmber" if kind == "amber" else "badgeRose")
+        if kind == "emerald":
+            accent, obj_name = "emerald", "badgeEmerald"
+        elif kind == "amber":
+            accent, obj_name = "amber", "badgeAmber"
+        else:
+            accent, obj_name = "rose", "badgeRose"
+        self._notice_inner.set_accent(accent)
+        self.notice_badge.setObjectName(obj_name)
         self.notice_badge.style().unpolish(self.notice_badge)
         self.notice_badge.style().polish(self.notice_badge)
         self.notice_badge.setText(badge)
@@ -1595,6 +1646,8 @@ class SkydiveHudWindow(QWidget):
             self._append_log("stopped" if evt.get("aborted") else "done", msg)
             if evt.get("ask_user") and msg:
                 self._show_notice("amber", "Question", msg)
+            elif not evt.get("aborted") and msg and msg.strip().lower() != "done":
+                self._show_notice("emerald", "Skydive", msg)
             self._set_state("idle" if (evt.get("aborted") or evt.get("ask_user")) else "done")
 
     def _quit_app(self) -> None:

@@ -237,6 +237,8 @@ def test_qt_hud_translucent_and_handles_events_offscreen(tmp_path: Path, monkeyp
         hud = SkydiveHudWindow(app)
         assert hud.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
         assert bool(hud.windowFlags() & Qt.WindowType.FramelessWindowHint) is True
+        assert hasattr(hud, "exit_btn")
+        fixed_size = hud.size()
 
         for st in ("thinking", "acting", "done", "blocked", "error", "idle"):
             hud._handle_event({"type": "state", "state": st})
@@ -244,9 +246,31 @@ def test_qt_hud_translucent_and_handles_events_offscreen(tmp_path: Path, monkeyp
 
         hud._handle_event({"type": "confirm", "model": "m:free", "speak": "Proceed?", "reasons": ["shell"]})
         assert hud.confirm_card.is_open() is True
+        assert hud.size() == fixed_size
         hud._handle_event({"type": "done", "message": "ok", "ask_user": True})
         assert hud._state == "idle"
         assert hud.notice_card.is_open() is True
+        assert hud.size() == fixed_size
+
+        # Non-empty normal done replies open emerald Skydive reply card
+        hud.notice_card.set_open(False, immediate=True)
+        hud._handle_event({"type": "done", "message": "Hi! Ready to help."})
+        assert hud.notice_card.is_open() is True
+        assert hud.notice_badge.text() == "Skydive"
+        assert hud.notice_msg.text() == "Hi! Ready to help."
+        assert hud.size() == fixed_size
+
+        # Click-to-toggle mic button calls mic_start / mic_stop properly
+        mic_calls = []
+        recording = {"on": False}
+        app.bridge.is_recording = lambda: recording["on"]
+        app.bridge.mic_start = lambda: (mic_calls.append("start"), recording.__setitem__("on", True), {"ok": True})[2]
+        app.bridge.mic_stop = lambda: (mic_calls.append("stop"), recording.__setitem__("on", False), {"ok": True})[2]
+        hud._on_mic_toggle()
+        assert hud.mic_btn.isChecked() is True
+        hud._on_mic_toggle()
+        assert hud.mic_btn.isChecked() is False
+        assert mic_calls == ["start", "stop"]
 
         submitted = []
         app.bridge.submit_goal = lambda text: submitted.append(text) or {"ok": True}

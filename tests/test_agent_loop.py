@@ -301,6 +301,27 @@ def test_optional_stt_reports_missing_gracefully(monkeypatch):
         stt.start_recording()
 
 
+def test_optional_stt_resamples_44100_to_16000_and_tracks_level():
+    import numpy as np
+    from open_skydive.voice.stt import resample_audio
+
+    stt = OptionalVoiceSTT()
+    assert stt.current_level() == 0.0
+
+    # 1 second at 44100 Hz -> 16000 samples float32
+    t = np.linspace(0.0, 1.0, 44100, endpoint=False, dtype=np.float32)
+    wave_44k = np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
+    resampled = resample_audio(wave_44k, 44100, 16000)
+    assert resampled.dtype == np.float32
+    assert resampled.shape == (16000,)
+
+    # Passthrough when sample rates match
+    same = resample_audio(resampled, 16000, 16000)
+    assert same.dtype == np.float32
+    assert same.shape == (16000,)
+    assert np.allclose(same, resampled)
+
+
 def test_agent_redacts_secrets_in_emitted_confirm_reasons(tmp_path):
     events = []
     secret = "sk-or-v1-secret-token-1234567890"
