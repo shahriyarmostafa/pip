@@ -59,6 +59,8 @@ class AppConfig:
     mic_device_index: int | None = None
     mic_gain: float = 1.0
     stt_model_size: str = "tiny.en"
+    auto_listen: bool = True
+    auto_submit_voice: bool = True
     active_avatar: str = "sakura"
     text_model_priority: list[str] = field(default_factory=list)
     vision_model_priority: list[str] = field(default_factory=list)

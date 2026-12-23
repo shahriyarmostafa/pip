@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -1054,6 +1055,14 @@ class SkydiveHudWindow(QWidget):
         self._build_ui(init)
         self._setup_tray()
         self._position_top_center()
+        if (
+            init.get("auto_listen")
+            and init.get("voice_available")
+            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        ):
+            res = self._bridge.start_auto_listen()
+            if res.get("ok"):
+                self.mic_btn.setChecked(True)
 
     def _relayout(self) -> None:
         # Fixed transparent canvas: never resize the Win32 layered HWND during animation.
@@ -1084,7 +1093,7 @@ class SkydiveHudWindow(QWidget):
         self.mic_btn = VectorIconButton(
             "mic",
             self._clock,
-            "Click to talk / click again to stop",
+            "Hands-free auto-listen (click to toggle)",
             checkable=True,
             size=26,
             accent="#38bdf8",
@@ -1453,7 +1462,7 @@ class SkydiveHudWindow(QWidget):
         self.pill.set_state(self._state)
         self.waveform.set_active(self._state == "listening")
         if self._state != "listening":
-            self.mic_btn.setChecked(False)
+            self.mic_btn.setChecked(self._bridge.is_auto_listening())
 
         if self._state == "listening":
             self.center_stack.setCurrentWidget(self.waveform)
@@ -1524,11 +1533,17 @@ class SkydiveHudWindow(QWidget):
         self._bridge.submit_goal(text)
 
     def _on_mic_toggle(self) -> None:
-        if self._bridge.is_recording():
+        if self._bridge.is_auto_listening():
+            self._bridge.stop_auto_listen()
+            self.mic_btn.setChecked(False)
+        elif self._bridge.is_recording():
             self._bridge.mic_stop()
             self.mic_btn.setChecked(False)
         else:
-            res = self._bridge.mic_start()
+            if self._bridge.get_settings().get("auto_listen"):
+                res = self._bridge.start_auto_listen()
+            else:
+                res = self._bridge.mic_start()
             self.mic_btn.setChecked(bool(res.get("ok")))
 
     def _on_toggle_text_only(self) -> None:
@@ -1660,6 +1675,12 @@ class SkydiveHudWindow(QWidget):
             if text:
                 self.goal_input.setText(text)
                 self.goal_input.setFocus()
+        elif etype == "voice_submitted":
+            text = str(evt.get("text") or "").strip()
+            if text:
+                self.notice_card.set_open(False)
+                self._append_log("voice", text)
+                self.ticker.setText(f"“{text}”")
         elif etype == "step":
             tag = str(evt.get("action") or "step")
             detail = str(evt.get("message") or evt.get("speak") or evt.get("thought") or tag)
@@ -1710,10 +1731,16 @@ class SkydiveHudWindow(QWidget):
         if self._dashboard is not None:
             self._dashboard.sync_from_event(evt)
 
+    def closeEvent(self, event) -> None:
+        self._bridge.stop_auto_listen()
+        self._bridge.stop_mic_monitor()
+        super().closeEvent(event)
+
     def _quit_app(self) -> None:
         if self._dashboard is not None:
             self._dashboard.hide()
             self._dashboard.close()
+        self._bridge.stop_auto_listen()
         self._bridge.stop_mic_monitor()
         self._clock.stop_all()
         self.tray.hide()

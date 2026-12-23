@@ -99,8 +99,11 @@ class HudBridge:
         self._lock = threading.Lock()
         self._text_only = False
         self._muted = not bool(getattr(agent.config, "tts_enabled", True))
+        self._auto_listen = bool(getattr(agent.config, "auto_listen", True))
+        self._auto_submit_voice = bool(getattr(agent.config, "auto_submit_voice", True))
         self._show_privacy_notice = bool(show_privacy_notice)
         self._recording = False
+        self._auto_listening = False
         self._active_avatar = self._normalize_initial_avatar(active_avatar)
 
     def _normalize_initial_avatar(self, requested: str) -> str:
@@ -129,6 +132,27 @@ class HudBridge:
 
     def push_event(self, event: dict[str, Any]) -> None:
         """Push a structured event dict from AgentController/bridge to the live HUD."""
+        etype = event.get("type")
+        if self._auto_listening:
+            stt = getattr(self._agent, "stt", None)
+            if etype == "state" and event.get("state") in ("thinking", "acting", "confirm"):
+                if stt is not None and hasattr(stt, "pause_auto_listen"):
+                    try:
+                        stt.pause_auto_listen()
+                    except Exception:
+                        pass
+            elif etype in ("done", "error", "blocked"):
+                if stt is not None and hasattr(stt, "resume_auto_listen"):
+                    def _resume() -> None:
+                        if self._auto_listening:
+                            try:
+                                stt.resume_auto_listen()
+                            except Exception:
+                                pass
+                    t = threading.Timer(0.9, _resume)
+                    t.daemon = True
+                    t.start()
+
         with self._lock:
             sink = self._event_sink
             window = self._window
@@ -171,6 +195,8 @@ class HudBridge:
             "avatars": resolve_avatar_assets(self._avatars_root / self._active_avatar),
             "avatar_packs": list_avatar_packs(self._avatars_root),
             "voice_available": voice_available,
+            "auto_listen": self._auto_listen,
+            "auto_submit_voice": self._auto_submit_voice,
             "show_privacy_notice": self._show_privacy_notice,
         }
 
@@ -237,7 +263,7 @@ class HudBridge:
 
     def get_mic_level(self) -> float:
         """Return normalized live microphone RMS level in [0.0, 1.0]."""
-        if not self._recording:
+        if not self._recording and not self._auto_listening:
             return 0.0
         stt = getattr(self._agent, "stt", None)
         if stt is None or not hasattr(stt, "current_level"):
@@ -246,6 +272,78 @@ class HudBridge:
             return max(0.0, min(1.0, float(stt.current_level())))
         except Exception:
             return 0.0
+
+    def is_auto_listening(self) -> bool:
+        """Return True when hands-free auto-listen is currently active."""
+        return bool(self._auto_listening)
+
+    def start_auto_listen(self) -> dict[str, Any]:
+        """Start continuous hands-free listening with silence auto-stop & auto-submit."""
+        stt = getattr(self._agent, "stt", None)
+        if stt is None or not stt.available():
+            return {"ok": False, "error": _VOICE_MISSING_MSG}
+
+        def _on_speech_start() -> None:
+            running = getattr(self._agent, "_running", None)
+            if running is not None and running.is_set():
+                return
+            self.push_event({"type": "state", "state": HudState.LISTENING.value})
+
+        def _on_utterance(audio: Any, rec_rate: int) -> None:
+            running = getattr(self._agent, "_running", None)
+            if running is not None and running.is_set():
+                return
+            self.push_event({"type": "state", "state": HudState.THINKING.value})
+            status_msg = "Loading voice model…" if getattr(stt, "_model", None) is None else "Transcribing…"
+            self.push_event({"type": "step", "action": "voice", "message": status_msg})
+            try:
+                transcript = stt.transcribe_audio(audio, rec_rate)
+            except Exception as exc:
+                self.push_event({"type": "error", "message": str(exc)})
+                self.push_event({"type": "state", "state": HudState.IDLE.value})
+                return
+
+            if not transcript:
+                self.push_event({"type": "state", "state": HudState.IDLE.value})
+                if self._auto_listening:
+                    try:
+                        stt.resume_auto_listen()
+                    except Exception:
+                        pass
+                return
+
+            if self._auto_submit_voice:
+                self.push_event({"type": "voice_submitted", "text": transcript})
+                self._agent.run_goal(transcript)
+            else:
+                self.push_event({"type": "draft", "text": transcript})
+                self.push_event({"type": "state", "state": HudState.IDLE.value})
+                if self._auto_listening:
+                    try:
+                        stt.resume_auto_listen()
+                    except Exception:
+                        pass
+
+        try:
+            stt.start_auto_listen(_on_speech_start, _on_utterance)
+        except Exception as exc:
+            msg = str(exc) or _VOICE_MISSING_MSG
+            self._auto_listening = False
+            self.push_event({"type": "error", "message": msg})
+            return {"ok": False, "error": msg}
+        self._auto_listening = True
+        return {"ok": True}
+
+    def stop_auto_listen(self) -> dict[str, Any]:
+        """Stop continuous hands-free listening stream if running."""
+        self._auto_listening = False
+        stt = getattr(self._agent, "stt", None)
+        if stt is not None and hasattr(stt, "stop_auto_listen"):
+            try:
+                stt.stop_auto_listen()
+            except Exception:
+                pass
+        return {"ok": True}
 
     def list_mic_devices(self) -> list[dict[str, Any]]:
         """List available microphone input devices for the Control Center."""
@@ -322,6 +420,8 @@ class HudBridge:
             "mic_device_index": getattr(cfg, "mic_device_index", None),
             "mic_gain": float(getattr(cfg, "mic_gain", 1.0)),
             "stt_model_size": str(getattr(cfg, "stt_model_size", "tiny.en")),
+            "auto_listen": self._auto_listen,
+            "auto_submit_voice": self._auto_submit_voice,
             "text_only": self._text_only,
             "muted": self._muted,
             "confirm_gate_enabled": bool(getattr(cfg, "confirm_gate_enabled", True)),
@@ -368,6 +468,20 @@ class HudBridge:
                 cfg.stt_model_size = model_size
                 persist["stt_model_size"] = model_size
                 stt_kwargs["model_size"] = model_size
+
+        if "auto_listen" in updates:
+            self._auto_listen = bool(updates["auto_listen"])
+            cfg.auto_listen = self._auto_listen
+            persist["auto_listen"] = self._auto_listen
+            if self._auto_listen:
+                self.start_auto_listen()
+            else:
+                self.stop_auto_listen()
+
+        if "auto_submit_voice" in updates:
+            self._auto_submit_voice = bool(updates["auto_submit_voice"])
+            cfg.auto_submit_voice = self._auto_submit_voice
+            persist["auto_submit_voice"] = self._auto_submit_voice
 
         if stt_kwargs and stt is not None and hasattr(stt, "configure"):
             stt.configure(**stt_kwargs)
@@ -451,6 +565,10 @@ class HudBridge:
             try:
                 transcript = stt.stop_and_transcribe()
                 if transcript:
+                    if self._auto_submit_voice:
+                        self.push_event({"type": "voice_submitted", "text": transcript})
+                        self._agent.run_goal(transcript)
+                        return
                     self.push_event({"type": "draft", "text": transcript})
                 else:
                     self.push_event(
@@ -461,8 +579,7 @@ class HudBridge:
                     )
             except Exception as exc:
                 self.push_event({"type": "error", "message": str(exc)})
-            finally:
-                self.push_event({"type": "state", "state": HudState.IDLE.value})
+            self.push_event({"type": "state", "state": HudState.IDLE.value})
 
         threading.Thread(target=_transcribe, name="open-skydive-stt", daemon=True).start()
         return {"ok": True}

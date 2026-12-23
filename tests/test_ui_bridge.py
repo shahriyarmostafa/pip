@@ -261,9 +261,11 @@ def test_qt_hud_translucent_and_handles_events_offscreen(tmp_path: Path, monkeyp
         assert hud.notice_msg.text() == "Hi! Ready to help."
         assert hud.size() == fixed_size
 
-        # Click-to-toggle mic button calls mic_start / mic_stop properly
+        # Click-to-toggle mic button calls mic_start / mic_stop properly when auto_listen is off
         mic_calls = []
         recording = {"on": False}
+        app.bridge._auto_listen = False
+        app.bridge._auto_listening = False
         app.bridge.is_recording = lambda: recording["on"]
         app.bridge.mic_start = lambda: (mic_calls.append("start"), recording.__setitem__("on", True), {"ok": True})[2]
         app.bridge.mic_stop = lambda: (mic_calls.append("stop"), recording.__setitem__("on", False), {"ok": True})[2]
@@ -369,5 +371,31 @@ def test_dashboard_window_offscreen_controls_all_tabs(tmp_path: Path, monkeypatc
         app.router.close()
         app.audit.close()
     qt_app.processEvents()
+
+
+def test_bridge_auto_listen_and_auto_submit_voice(tmp_path: Path) -> None:
+    bridge, agent, _audit, config_path = _make_bridge(tmp_path)
+    agent.stt.available.return_value = True
+    agent.stt.stop_and_transcribe.return_value = "open notepad"
+    agent.stt._model = object()
+    events: list[dict] = []
+    bridge.set_event_sink(events.append)
+
+    res = bridge.update_settings({"auto_listen": False, "auto_submit_voice": True})
+    assert res["ok"] is True
+    saved = json.loads(config_path.read_text(encoding="utf-8"))
+    assert saved["auto_listen"] is False
+    assert saved["auto_submit_voice"] is True
+
+    # Manual mic_stop auto-submits directly to agent.run_goal without Enter
+    bridge._recording = True
+    bridge.mic_stop()
+    for _ in range(100):
+        if agent.run_goal.called:
+            break
+        import time as _t
+        _t.sleep(0.01)
+    agent.run_goal.assert_called_once_with("open notepad")
+    assert any(e.get("type") == "voice_submitted" and e.get("text") == "open notepad" for e in events)
 
 

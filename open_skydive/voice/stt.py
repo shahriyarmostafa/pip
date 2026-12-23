@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Callable
 import importlib
 import importlib.util
 import threading
@@ -44,6 +46,9 @@ class OptionalVoiceSTT:
         self._chunks: list[Any] = []
         self._stream: Any = None
         self._monitor_stream: Any = None
+        self._auto_stream: Any = None
+        self._auto_paused: bool = False
+        self._auto_active: bool = False
         self._model: Any = None
 
     def current_level(self) -> float:
@@ -152,6 +157,7 @@ class OptionalVoiceSTT:
     def start_monitor(self) -> None:
         """Open a lightweight input stream solely to compute live gain-adjusted RMS."""
         self._require_available()
+        self.stop_auto_listen()
         self.stop_monitor()
         sounddevice = importlib.import_module("sounddevice")
         numpy = importlib.import_module("numpy")
@@ -200,9 +206,146 @@ class OptionalVoiceSTT:
         if not self.available():
             raise RuntimeError(_INSTALL_HINT)
 
+    def is_auto_listening(self) -> bool:
+        """Return True when continuous hands-free listening stream is active."""
+        with self._lock:
+            return bool(self._auto_active)
+
+    def pause_auto_listen(self) -> None:
+        """Temporarily pause auto-listen detection (e.g. while agent acts/speaks)."""
+        with self._lock:
+            self._auto_paused = True
+            self._level = 0.0
+
+    def resume_auto_listen(self) -> None:
+        """Resume auto-listen detection after agent finishes."""
+        with self._lock:
+            self._auto_paused = False
+
+    def stop_auto_listen(self) -> None:
+        """Stop and close the continuous auto-listen microphone stream."""
+        with self._lock:
+            stream = self._auto_stream
+            self._auto_stream = None
+            self._auto_active = False
+            self._auto_paused = False
+            self._level = 0.0
+        if stream is not None:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
+
+    def start_auto_listen(
+        self,
+        on_speech_start: Callable[[], None],
+        on_utterance: Callable[[Any, int], None],
+        silence_seconds: float = 1.0,
+        speech_threshold: float = 0.022,
+    ) -> None:
+        """Continuously monitor mic with pre-roll + silence auto-stop for hands-free commands."""
+        self._require_available()
+        self.stop_monitor()
+        self.stop_auto_listen()
+        sounddevice = importlib.import_module("sounddevice")
+        numpy = importlib.import_module("numpy")
+
+        with self._lock:
+            device_index = self._device_index
+
+        state: dict[str, Any] = {
+            "speaking": False,
+            "speech_frames": 0,
+            "silence_frames": 0,
+            "chunks": [],
+            "preroll": deque(maxlen=15),
+        }
+        rec_rate_box = [self._sample_rate]
+
+        def _auto_cb(indata: Any, frames: int, _time_info: Any, _status: Any) -> None:
+            with self._lock:
+                if not self._auto_active:
+                    return
+                paused = self._auto_paused
+                gain = self._gain
+            scaled = numpy.clip(indata * gain, -1.0, 1.0)
+            rms = float(numpy.sqrt(numpy.mean(scaled * scaled)))
+            if paused:
+                state["speaking"] = False
+                state["speech_frames"] = 0
+                state["silence_frames"] = 0
+                state["chunks"].clear()
+                state["preroll"].clear()
+                with self._lock:
+                    self._level = 0.0
+                return
+
+            with self._lock:
+                self._level = min(1.0, rms * 14.0)
+
+            rate = max(1, rec_rate_box[0])
+            min_speech_frames = int(rate * 0.30)
+            max_silence_frames = int(rate * silence_seconds)
+            max_utt_frames = int(rate * 14.0)
+            preroll_max = max(3, int(round((rate * 0.30) / max(1, frames))))
+            if state["preroll"].maxlen != preroll_max:
+                state["preroll"] = deque(state["preroll"], maxlen=preroll_max)
+
+            chunk = indata.copy()
+            if not state["speaking"]:
+                state["preroll"].append(chunk)
+                if rms >= speech_threshold:
+                    state["speaking"] = True
+                    state["chunks"] = list(state["preroll"])
+                    state["preroll"].clear()
+                    state["speech_frames"] = sum(int(c.shape[0]) for c in state["chunks"])
+                    state["silence_frames"] = 0
+                    threading.Thread(target=on_speech_start, daemon=True).start()
+                return
+
+            state["chunks"].append(chunk)
+            state["speech_frames"] += frames
+            if rms < speech_threshold * 0.72:
+                state["silence_frames"] += frames
+            else:
+                state["silence_frames"] = 0
+
+            done_silence = (
+                state["silence_frames"] >= max_silence_frames
+                and state["speech_frames"] >= min_speech_frames
+            )
+            done_max = state["speech_frames"] >= max_utt_frames
+            if done_silence or done_max:
+                collected = state["chunks"]
+                state["chunks"] = []
+                state["speaking"] = False
+                state["speech_frames"] = 0
+                state["silence_frames"] = 0
+                with self._lock:
+                    self._auto_paused = True
+                    self._level = 0.0
+                if collected:
+                    audio = numpy.concatenate(collected, axis=0).reshape(-1)
+                    rec_rate = rec_rate_box[0]
+                    threading.Thread(
+                        target=on_utterance,
+                        args=(audio, rec_rate),
+                        name="open-skydive-autostt",
+                        daemon=True,
+                    ).start()
+
+        stream, rec_rate = self._open_input_stream(sounddevice, device_index, _auto_cb)
+        rec_rate_box[0] = rec_rate
+        with self._lock:
+            self._auto_paused = False
+            self._auto_active = True
+            self._auto_stream = stream
+            stream.start()
+
     def start_recording(self) -> None:
         """Begin capturing mono float32 microphone audio at native device rate into memory."""
         self._require_available()
+        self.stop_auto_listen()
         self.stop_monitor()
         sounddevice = importlib.import_module("sounddevice")
         numpy = importlib.import_module("numpy")
@@ -228,32 +371,16 @@ class OptionalVoiceSTT:
             stream.start()
             self._stream = stream
 
-    def stop_and_transcribe(self) -> str:
-        """Stop recording, apply gain, resample to 16kHz, transcribe, and return draft text."""
+    def transcribe_audio(self, audio: Any, rec_rate: int) -> str:
+        """Apply gain, resample to 16kHz, lazily load Whisper, and transcribe mono float32 audio."""
         self._require_available()
         with self._lock:
-            stream = self._stream
-            self._stream = None
-            chunks = self._chunks
-            self._chunks = []
-            rec_rate = self._record_rate
             gain = self._gain
-            self._level = 0.0
-
-        if stream is not None:
-            try:
-                stream.stop()
-            finally:
-                stream.close()
-
-        if not chunks:
-            return ""
-
         numpy = importlib.import_module("numpy")
-        audio = numpy.concatenate(chunks, axis=0).reshape(-1)
-        audio = numpy.clip(audio * gain, -1.0, 1.0).astype(numpy.float32)
-        audio = resample_audio(audio, rec_rate, self._sample_rate)
-        if audio.size < int(self._sample_rate * 0.1) or float(numpy.max(numpy.abs(audio))) < 1e-4:
+        arr = numpy.asarray(audio, dtype=numpy.float32).reshape(-1)
+        arr = numpy.clip(arr * gain, -1.0, 1.0).astype(numpy.float32)
+        arr = resample_audio(arr, rec_rate, self._sample_rate)
+        if arr.size < int(self._sample_rate * 0.1) or float(numpy.max(numpy.abs(arr))) < 1e-4:
             return ""
 
         if self._model is None:
@@ -267,5 +394,29 @@ class OptionalVoiceSTT:
         transcribe_kwargs: dict[str, Any] = {"vad_filter": False}
         if self._model_size.endswith(".en"):
             transcribe_kwargs["language"] = "en"
-        segments, _info = self._model.transcribe(audio, **transcribe_kwargs)
+        segments, _info = self._model.transcribe(arr, **transcribe_kwargs)
         return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
+
+    def stop_and_transcribe(self) -> str:
+        """Stop recording, apply gain, resample to 16kHz, transcribe, and return draft text."""
+        self._require_available()
+        with self._lock:
+            stream = self._stream
+            self._stream = None
+            chunks = self._chunks
+            self._chunks = []
+            rec_rate = self._record_rate
+            self._level = 0.0
+
+        if stream is not None:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
+
+        if not chunks:
+            return ""
+
+        numpy = importlib.import_module("numpy")
+        audio = numpy.concatenate(chunks, axis=0).reshape(-1)
+        return self.transcribe_audio(audio, rec_rate)

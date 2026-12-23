@@ -54,12 +54,17 @@ def is_zero_priced(model: dict[str, Any]) -> bool:
     return True
 
 
+def _is_slow_reasoning_model(model_id: str) -> bool:
+    low = model_id.lower()
+    return any(tok in low for tok in ("reasoning", "thinking", "-r1", "/r1"))
+
+
 def _order_pool(candidates: list[str], priority: list[str]) -> list[str]:
     candidate_set = set(candidates)
     ordered = [model_id for model_id in dict.fromkeys(priority) if model_id in candidate_set]
     seen = set(ordered)
     remaining = [model_id for model_id in candidates if model_id not in seen]
-    remaining.sort(key=lambda model_id: not model_id.endswith(":free"))
+    remaining.sort(key=lambda model_id: (not model_id.endswith(":free"), _is_slow_reasoning_model(model_id)))
     return ordered + remaining
 
 
@@ -171,7 +176,11 @@ class OpenRouterClient:
         self._state_dir = Path(state_dir)
         self._audit = audit
         self._owns_client = http_client is None
-        self._http_client = http_client if http_client is not None else httpx.Client(timeout=30.0)
+        self._http_client = (
+            http_client
+            if http_client is not None
+            else httpx.Client(timeout=httpx.Timeout(12.0, connect=5.0))
+        )
         self._cache_path = self._state_dir / "models_cache.json"
         self._cooldowns: dict[str, float] = {}
         self.budget = BudgetTracker(self._state_dir / "budget.json", config.daily_request_limit)
@@ -318,7 +327,7 @@ class OpenRouterClient:
         url = self._endpoint("/chat/completions")
         for model_id in eligible[:max_attempts]:
             self.budget.consume(override=override_budget)
-            body = json.dumps({"model": model_id, "messages": messages}).encode("utf-8")
+            body = json.dumps({"model": model_id, "messages": messages, "max_tokens": 512}).encode("utf-8")
             req_bytes = len(body)
 
             try:

@@ -483,3 +483,24 @@ def test_agent_restores_focus_only_when_foreground_is_hud_on_resume_elevated(tmp
     assert drv.focused_hwnds == [55]
     assert drv.observe_calls == 1
     assert any(e["type"] == "done" for e in events)
+
+
+def test_agent_falls_back_from_vision_to_text_pool_on_no_free_model(tmp_path):
+    events = []
+    # Sparse UI triggers vision escalation on a non-HUD window
+    drv = FakeDriver()
+    drv.observe = lambda **kw: Observation(
+        drv._window,
+        [],
+        region_hash="h1",
+        image_jpeg=b"jpg" if kw.get("include_screenshot") else None,
+        used_vision=bool(kw.get("include_screenshot")),
+    )
+    router = FakeRouter([
+        NoFreeModelError("All eligible zero-priced models failed"),
+        '{"thought":"ok","actions":[{"type":"done","message":"Recovered via text"}],"done":true}',
+    ])
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("say hello")
+    assert [c["vision"] for c in router.calls] == [True, False]
+    assert any(e["type"] == "done" and "Recovered via text" in e["message"] for e in events)

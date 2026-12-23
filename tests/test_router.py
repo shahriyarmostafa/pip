@@ -299,3 +299,19 @@ def test_router_caps_rotation_attempts_per_chat_call(tmp_path: Path):
     with pytest.raises(NoFreeModelError):
         client.chat([{"role": "user", "content": "hi"}], vision=False)
     assert client.budget.count == 4
+
+
+def test_partition_free_models_deprioritizes_slow_reasoning_models():
+    raw = [
+        {"id": "vendor/big-reasoning:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+        {"id": "vendor/deep-thinking:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+        {"id": "vendor/fast-chat:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+        {"id": "vendor/other-r1:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+    ]
+    text_pool, _ = partition_free_models(raw, [], [])
+    assert text_pool[0] == "vendor/fast-chat:free"
+    assert set(text_pool[1:]) == {
+        "vendor/big-reasoning:free",
+        "vendor/deep-thinking:free",
+        "vendor/other-r1:free",
+    }

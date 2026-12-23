@@ -133,3 +133,16 @@ def test_parse_plan_response_rejects_bad_json_and_unknown_action():
         parse_plan_response('{"actions":[{"type":"click","target_id":"not-an-int"}]}')
     with pytest.raises(ValueError):
         parse_plan_response('{"actions":[{"type":"hotkey","keys":"ctrl+c"}]}')
+
+
+def test_should_not_escalate_to_vision_for_open_skydive_hud_on_non_visual_goal():
+    from open_skydive.models import Observation, Rect, WindowInfo
+    from open_skydive.planner import should_escalate_to_vision
+
+    hud_obs = Observation(
+        window=WindowInfo(1, "Open Skydive", "python.exe", Rect(0, 0, 494, 420)),
+        elements=[],
+    )
+    assert should_escalate_to_vision(hud_obs, "open notepad") is False
+    assert should_escalate_to_vision(hud_obs, "what colors are on screen?") is True
+    assert should_escalate_to_vision(hud_obs, "open notepad", last_batch_no_change=True) is True

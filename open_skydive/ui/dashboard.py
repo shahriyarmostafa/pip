@@ -625,6 +625,14 @@ class SkydiveDashboardWindow(QWidget):
         self.stt_result_lbl.setObjectName("muted")
         self.stt_result_lbl.setWordWrap(True)
         l2.addWidget(self.stt_result_lbl)
+
+        self.auto_listen_chk = QCheckBox("Hands-free auto-listen (speak anytime, no clicking)")
+        self.auto_listen_chk.toggled.connect(lambda v: self._save_setting("auto_listen", bool(v)))
+        l2.addWidget(self.auto_listen_chk)
+
+        self.auto_submit_chk = QCheckBox("Auto-run voice commands (no Enter needed)")
+        self.auto_submit_chk.toggled.connect(lambda v: self._save_setting("auto_submit_voice", bool(v)))
+        l2.addWidget(self.auto_submit_chk)
         lay.addWidget(c2)
 
         # Offline TTS card
@@ -866,6 +874,8 @@ class SkydiveDashboardWindow(QWidget):
                 self.stt_combo.setCurrentIndex(idx)
 
             self.mute_chk.setChecked(bool(settings.get("muted")))
+            self.auto_listen_chk.setChecked(bool(settings.get("auto_listen", True)))
+            self.auto_submit_chk.setChecked(bool(settings.get("auto_submit_voice", True)))
             self.text_only_chk.setChecked(bool(settings.get("text_only")))
             self.confirm_chk.setChecked(bool(settings.get("confirm_gate_enabled", True)))
             self.vision_chk.setChecked(bool(settings.get("vision_enabled", True)))
@@ -1021,6 +1031,8 @@ class SkydiveDashboardWindow(QWidget):
             self._save_setting("muted", bool(muted))
 
     def _save_setting(self, key: str, value: Any) -> None:
+        if self._updating_ui:
+            return
         try:
             self._bridge.update_settings({key: value})
         except Exception:
@@ -1159,6 +1171,10 @@ class SkydiveDashboardWindow(QWidget):
             try:
                 if "muted" in s:
                     self.mute_chk.setChecked(bool(s["muted"]))
+                if "auto_listen" in s:
+                    self.auto_listen_chk.setChecked(bool(s["auto_listen"]))
+                if "auto_submit_voice" in s:
+                    self.auto_submit_chk.setChecked(bool(s["auto_submit_voice"]))
                 if "text_only" in s:
                     self.text_only_chk.setChecked(bool(s["text_only"]))
                 if "daily_request_limit" in s:

@@ -55,9 +55,11 @@ def should_escalate_to_vision(
         return False
     if last_batch_no_change:
         return True
-    if len(obs.elements) < min_uia_nodes:
+    if _VISUAL_QUERY_RE.search(goal or ""):
         return True
-    return bool(_VISUAL_QUERY_RE.search(goal or ""))
+    if "open skydive" in (obs.window.title or "").lower():
+        return False
+    return len(obs.elements) < min_uia_nodes
 
 
 def _redact_history_content(content: Any, shield: PrivacyShield) -> Any:

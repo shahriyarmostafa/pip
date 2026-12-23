@@ -332,6 +332,53 @@ class AgentController:
                         vision=use_vision,
                         override_budget=override_budget,
                     )
+                except NoFreeModelError as exc:
+                    if use_vision:
+                        # Automatic fast fallback to text pool when vision models fail/timeout.
+                        text_messages = build_messages(
+                            clean_goal,
+                            obs,
+                            self._history,
+                            self.shield,
+                            use_vision=False,
+                            last_feedback=last_feedback,
+                        )
+                        try:
+                            raw_reply, model_id = self.router.chat(
+                                text_messages,
+                                vision=False,
+                                override_budget=override_budget,
+                            )
+                        except BudgetExceededError as bexc:
+                            count, limit = self._budget_snapshot()
+                            self.audit.record({"event": "budget_exceeded", "count": count, "limit": limit})
+                            self._set_state(HudState.BLOCKED)
+                            self._emit(
+                                {
+                                    "type": "budget",
+                                    "message": str(bexc),
+                                    "count": count,
+                                    "limit": limit,
+                                }
+                            )
+                            self._speak("Daily free request limit reached.")
+                            return
+                        except NoFreeModelError as exc2:
+                            self.audit.record({"event": "no_free_model", "error": str(exc2)})
+                            self._set_state(HudState.ERROR)
+                            self._emit({"type": "error", "message": str(exc2)})
+                            return
+                        except Exception as exc2:
+                            msg = self.shield.redact_text(str(exc2))
+                            self.audit.record({"event": "router_error", "error": msg})
+                            self._set_state(HudState.ERROR)
+                            self._emit({"type": "error", "message": msg})
+                            return
+                    else:
+                        self.audit.record({"event": "no_free_model", "error": str(exc)})
+                        self._set_state(HudState.ERROR)
+                        self._emit({"type": "error", "message": str(exc)})
+                        return
                 except BudgetExceededError as exc:
                     count, limit = self._budget_snapshot()
                     self.audit.record({"event": "budget_exceeded", "count": count, "limit": limit})
@@ -345,11 +392,6 @@ class AgentController:
                         }
                     )
                     self._speak("Daily free request limit reached.")
-                    return
-                except NoFreeModelError as exc:
-                    self.audit.record({"event": "no_free_model", "error": str(exc)})
-                    self._set_state(HudState.ERROR)
-                    self._emit({"type": "error", "message": str(exc)})
                     return
                 except Exception as exc:
                     msg = self.shield.redact_text(str(exc))
