@@ -217,7 +217,19 @@ def test_qt_hud_translucent_and_handles_events_offscreen(tmp_path: Path, monkeyp
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
-    from open_skydive.ui.qt_hud import SkydiveHudWindow
+    from open_skydive.ui.qt_hud import SkydiveHudWindow, Spring
+
+    # Critically damped spring settles smoothly without overshoot
+    sp = Spring(0.0, damping=1.0, response=0.25)
+    sp.set_target(100.0)
+    max_val = 0.0
+    for _ in range(120):
+        still = sp.step(1.0 / 120.0)
+        max_val = max(max_val, sp.value)
+        if not still:
+            break
+    assert sp.value == 100.0
+    assert max_val <= 100.5
 
     qt_app = QApplication.instance() or QApplication([])
     app = build_app(base_dir=tmp_path)
@@ -231,16 +243,17 @@ def test_qt_hud_translucent_and_handles_events_offscreen(tmp_path: Path, monkeyp
             assert hud._state == st
 
         hud._handle_event({"type": "confirm", "model": "m:free", "speak": "Proceed?", "reasons": ["shell"]})
-        assert hud.confirm_card.isHidden() is False
+        assert hud.confirm_card.is_open() is True
         hud._handle_event({"type": "done", "message": "ok", "ask_user": True})
         assert hud._state == "idle"
-        assert hud.notice_card.isHidden() is False
+        assert hud.notice_card.is_open() is True
 
         submitted = []
         app.bridge.submit_goal = lambda text: submitted.append(text) or {"ok": True}
         hud.goal_input.setText("open notepad")
         hud._submit_goal()
         assert submitted == ["open notepad"]
+        hud._clock.stop_all()
         hud.tray.hide()
         hud.close()
     finally:
