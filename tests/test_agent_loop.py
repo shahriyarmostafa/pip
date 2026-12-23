@@ -1,0 +1,301 @@
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from open_skydive.agent import AgentController
+from open_skydive.config import load_config
+from open_skydive.models import HudState, Observation, Rect, UIElement, WindowInfo
+from open_skydive.privacy import AuditLogger, PrivacyShield
+from open_skydive.router import BudgetExceededError, NoFreeModelError
+from open_skydive.voice.stt import OptionalVoiceSTT
+from open_skydive.voice.tts import OfflineTTS
+
+
+class FakeDriver:
+    def __init__(self, hashes=None, window=None, elevated=False, corner_failsafe=False):
+        self.executed = []
+        self.armed = False
+        self.arm_calls = 0
+        self.disarm_calls = 0
+        self.observe_calls = 0
+        self.kill_cb = None
+        self.hashes = list(hashes or ["h1", "h1", "h1"])
+        self.corner_failsafe = corner_failsafe
+        self._window = window or WindowInfo(
+            1, "draft.txt - Notepad", "notepad.exe", Rect(0, 0, 800, 600), is_elevated=elevated
+        )
+
+    def active_window_info(self):
+        return self._window
+
+    def is_elevated(self, hwnd):
+        return self._window.is_elevated
+
+    def observe(self, **kw):
+        self.observe_calls += 1
+        els = [UIElement(i, "Button", f"B{i}", Rect(0, i * 10, 40, i * 10 + 10)) for i in range(1, 10)]
+        return Observation(self._window, els, region_hash=self.hashes[0])
+
+    def region_hash(self, rect=None):
+        return self.hashes.pop(0) if len(self.hashes) > 1 else self.hashes[0]
+
+    def execute(self, action, elements):
+        self.executed.append(action.type)
+
+    def arm_kill_switch(self, cb, hotkey="F12"):
+        self.armed = True
+        self.arm_calls += 1
+        self.kill_cb = cb
+
+    def disarm_kill_switch(self):
+        self.armed = False
+        self.disarm_calls += 1
+
+    def is_corner_failsafe(self):
+        return self.corner_failsafe
+
+
+class FakeBudget:
+    count = 1
+    daily_limit = 50
+
+
+class FakeRouter:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.budget = FakeBudget()
+        self.calls = []
+
+    def chat(self, messages, vision=False, override_budget=False):
+        self.calls.append({"messages": messages, "vision": vision, "override_budget": override_budget})
+        item = self.replies.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item, "fake/model:free"
+
+
+def _make_agent(tmp_path, drv, router, events, cfg=None, tts=None):
+    cfg = cfg or load_config(tmp_path)
+    shield = PrivacyShield(cfg)
+    audit = AuditLogger(tmp_path / "a.jsonl", shield)
+    return AgentController(cfg, drv, router, shield, audit, tts=tts, on_event=events.append)
+
+
+def test_agent_aborts_remaining_batch_on_ui_hash_divergence(tmp_path):
+    cfg = load_config(tmp_path)
+    events = []
+    # Action 1 changes hash unexpectedly from "h1" -> "DIFFERENT"
+    drv = FakeDriver(hashes=["h1", "DIFFERENT", "DIFFERENT"])
+    router = FakeRouter([
+        '{"thought":"batch","actions":[{"type":"click","target_id":1},{"type":"type","text":"oops"}],"done":false}',
+        '{"thought":"done","actions":[{"type":"done","message":"Recovered"}],"done":true}',
+    ])
+    shield = PrivacyShield(cfg)
+    agent = AgentController(cfg, drv, router, shield, AuditLogger(tmp_path / "a.jsonl", shield), on_event=events.append)
+    agent.run_goal_sync("test")
+    assert drv.executed == ["click"]
+    assert drv.armed is False
+    assert any(e["type"] == "done" for e in events)
+
+
+def test_agent_aborts_remaining_batch_on_hwnd_divergence(tmp_path):
+    events = []
+    win1 = WindowInfo(1, "draft.txt - Notepad", "notepad.exe", Rect(0, 0, 800, 600))
+    win2 = WindowInfo(99, "Other Window", "other.exe", Rect(0, 0, 800, 600))
+
+    class SwitchingDriver(FakeDriver):
+        def execute(self, action, elements):
+            super().execute(action, elements)
+            self._window = win2
+
+    drv = SwitchingDriver(hashes=["h1", "h1", "h1"], window=win1)
+    router = FakeRouter([
+        '{"thought":"batch","actions":[{"type":"click","target_id":1},{"type":"type","text":"wrong"}],"done":false}',
+        '{"thought":"done","actions":[{"type":"done","message":"Recovered"}],"done":true}',
+    ])
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("test hwnd")
+    assert drv.executed == ["click"]
+    assert drv.armed is False
+    assert any(e["type"] == "done" for e in events)
+
+
+def test_agent_blocks_sensitive_window_with_zero_api_calls(tmp_path):
+    cfg = load_config(tmp_path)
+    events = []
+    win = WindowInfo(2, "Bitwarden", "bitwarden.exe", Rect(0, 0, 500, 500))
+    drv = FakeDriver(window=win)
+    router = FakeRouter([])
+    shield = PrivacyShield(cfg)
+    agent = AgentController(cfg, drv, router, shield, AuditLogger(tmp_path / "a.jsonl", shield), on_event=events.append)
+    agent.run_goal_sync("read vault")
+    assert any(e["type"] == "blocked" for e in events)
+    assert drv.observe_calls == 0
+    assert drv.executed == []
+    assert router.calls == []
+    assert drv.armed is False
+
+
+def test_agent_pauses_for_confirm_and_cancels_cleanly(tmp_path):
+    cfg = load_config(tmp_path)
+    events = []
+    drv = FakeDriver()
+    router = FakeRouter(['{"thought":"run","actions":[{"type":"open_app","app":"powershell.exe"}],"done":true}'])
+    shield = PrivacyShield(cfg)
+    agent = AgentController(cfg, drv, router, shield, AuditLogger(tmp_path / "a.jsonl", shield), on_event=events.append)
+    t = threading.Thread(target=agent.run_goal_sync, args=("open ps",))
+    t.start()
+    for _ in range(100):
+        if any(e["type"] == "confirm" for e in events):
+            break
+        threading.Event().wait(0.01)
+    agent.cancel_confirmation()
+    t.join(timeout=2)
+    assert drv.executed == []
+    assert drv.armed is False
+    assert any(e["type"] == "confirm" for e in events)
+
+
+def test_agent_pauses_for_confirm_and_executes_when_approved(tmp_path):
+    events = []
+    drv = FakeDriver()
+    router = FakeRouter(['{"thought":"run","actions":[{"type":"open_app","app":"powershell.exe"}],"done":true}'])
+    agent = _make_agent(tmp_path, drv, router, events)
+    t = threading.Thread(target=agent.run_goal_sync, args=("open ps",))
+    t.start()
+    for _ in range(100):
+        if any(e["type"] == "confirm" for e in events):
+            break
+        threading.Event().wait(0.01)
+    agent.approve_confirmation()
+    t.join(timeout=2)
+    assert drv.executed == ["open_app"]
+    assert drv.armed is False
+    assert any(e["type"] == "done" for e in events)
+
+
+def test_agent_pauses_for_elevated_window_and_resumes(tmp_path):
+    events = []
+    drv = FakeDriver(elevated=True)
+    router = FakeRouter(['{"thought":"done","actions":[{"type":"done","message":"ok"}],"done":true}'])
+    agent = _make_agent(tmp_path, drv, router, events)
+    t = threading.Thread(target=agent.run_goal_sync, args=("elevated task",))
+    t.start()
+    for _ in range(100):
+        if any(e["type"] == "elevated" for e in events):
+            break
+        threading.Event().wait(0.01)
+    assert drv.observe_calls == 0
+    agent.resume_elevated()
+    t.join(timeout=2)
+    assert drv.observe_calls == 1
+    assert drv.armed is False
+    assert any(e["type"] == "done" for e in events)
+
+
+def test_agent_handles_budget_exceeded_error(tmp_path):
+    events = []
+    drv = FakeDriver()
+    router = FakeRouter([BudgetExceededError("Daily limit reached")])
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("check budget")
+    assert any(e["type"] == "budget" for e in events)
+    assert drv.armed is False
+    assert any(e.get("state") == HudState.BLOCKED.value for e in events if e["type"] == "state")
+
+
+def test_agent_handles_no_free_model_error(tmp_path):
+    events = []
+    drv = FakeDriver()
+    router = FakeRouter([NoFreeModelError("No free models")])
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("check models")
+    assert any(e["type"] == "error" for e in events)
+    assert drv.armed is False
+
+
+def test_agent_recovers_from_bad_json_and_respects_max_calls_per_task(tmp_path):
+    cfg = load_config(tmp_path)
+    cfg.max_calls_per_task = 2
+    events = []
+    drv = FakeDriver()
+    router = FakeRouter(["not json at all", "still not json"])
+    agent = _make_agent(tmp_path, drv, router, events, cfg=cfg)
+    agent.run_goal_sync("bad json loop")
+    assert len(router.calls) == 2
+    assert drv.armed is False
+    assert any(e["type"] == "error" and "max calls" in e["message"].lower() for e in events)
+
+
+def test_agent_corner_failsafe_aborts_and_disarms(tmp_path):
+    events = []
+    drv = FakeDriver(corner_failsafe=True)
+    router = FakeRouter([])
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("failsafe test")
+    assert router.calls == []
+    assert drv.armed is False
+    assert any(e["type"] == "done" and "failsafe" in e["message"].lower() for e in events)
+
+
+def test_agent_keeps_rolling_5_turn_history_and_clears(tmp_path):
+    cfg = load_config(tmp_path)
+    cfg.session_turn_limit = 5
+    events = []
+    drv = FakeDriver()
+    replies = [
+        f'{{"thought":"t{i}","actions":[{{"type":"done","message":"m{i}"}}],"done":true}}'
+        for i in range(7)
+    ]
+    router = FakeRouter(replies)
+    agent = _make_agent(tmp_path, drv, router, events, cfg=cfg)
+    for i in range(6):
+        agent.run_goal_sync(f"goal-{i}")
+    # 7th goal should only see the last 5 turns (10 messages + system + current user = 12)
+    agent.run_goal_sync("goal-6")
+    last_msgs = router.calls[-1]["messages"]
+    assert len(last_msgs) == 12
+    assert "goal-0" not in str(last_msgs)
+    assert "goal-1" in str(last_msgs)
+    agent.clear_session()
+    assert len(agent._history) == 0
+
+
+def test_offline_tts_queue_and_mute_toggle(monkeypatch):
+    spoken = []
+    stopped = threading.Event()
+
+    class FakeEngine:
+        def say(self, text):
+            spoken.append(text)
+
+        def runAndWait(self):
+            pass
+
+        def stop(self):
+            stopped.set()
+
+    import open_skydive.voice.tts as tts_mod
+
+    monkeypatch.setattr(tts_mod, "pyttsx3", SimpleNamespace(init=lambda driver=None: FakeEngine()))
+    tts = OfflineTTS(enabled=True)
+    tts.speak("Hello offline")
+    for _ in range(100):
+        if spoken:
+            break
+        threading.Event().wait(0.01)
+    assert spoken == ["Hello offline"]
+    tts.set_enabled(False)
+    tts.speak("Should not speak")
+    threading.Event().wait(0.05)
+    assert spoken == ["Hello offline"]
+    tts.stop()
+
+
+def test_optional_stt_reports_missing_gracefully(monkeypatch):
+    stt = OptionalVoiceSTT()
+    monkeypatch.setattr(stt, "_can_import", lambda: False)
+    assert stt.available() is False
+    with pytest.raises(RuntimeError, match="voice"):
+        stt.start_recording()

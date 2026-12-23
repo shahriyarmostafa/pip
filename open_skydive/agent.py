@@ -1,0 +1,521 @@
+"""Agent controller orchestrating observation, zero-spend planning, guardrails, and safety gates."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from typing import Any
+
+from open_skydive.config import AppConfig
+from open_skydive.driver.base import PlatformDriver
+from open_skydive.guardrails import evaluate_batch
+from open_skydive.models import Action, HudState
+from open_skydive.planner import build_messages, parse_plan_response, should_escalate_to_vision
+from open_skydive.privacy import AuditLogger, PrivacyShield
+from open_skydive.router import BudgetExceededError, NoFreeModelError, OpenRouterClient
+from open_skydive.voice.stt import OptionalVoiceSTT
+from open_skydive.voice.tts import OfflineTTS
+
+
+class AgentController:
+    """Runs the OS-agnostic observe -> plan -> guardrail -> act loop on a background thread."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        driver: PlatformDriver,
+        router: OpenRouterClient,
+        shield: PrivacyShield,
+        audit: AuditLogger,
+        tts: OfflineTTS | None = None,
+        stt: OptionalVoiceSTT | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.driver = driver
+        self.router = router
+        self.shield = shield
+        self.audit = audit
+        self.tts = tts
+        self.stt = stt
+        self._on_event = on_event
+
+        self._lock = threading.Lock()
+        self._running = threading.Event()
+        self._stop_event = threading.Event()
+        self._abort_reason = ""
+        self._confirm_event = threading.Event()
+        self._confirm_approved = False
+        self._elevated_event = threading.Event()
+        self._elevated_resumed = False
+        self._text_only = False
+        self._history: list[dict[str, str]] = []
+        self._worker: threading.Thread | None = None
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(event)
+        except Exception:
+            pass
+
+    def _set_state(self, state: HudState) -> None:
+        self._emit({"type": "state", "state": state.value})
+
+    def _speak(self, text: str) -> None:
+        if self.tts is not None and text:
+            self.tts.speak(self.shield.redact_text(text))
+
+    def _on_kill_switch(self) -> None:
+        with self._lock:
+            if not self._abort_reason:
+                self._abort_reason = "Kill switch triggered"
+        self._stop_event.set()
+        self._confirm_event.set()
+        self._elevated_event.set()
+        if self.tts is not None:
+            self.tts.stop()
+
+    def _check_abort(self) -> str | None:
+        if self._stop_event.is_set():
+            with self._lock:
+                return self._abort_reason or "Stopped by user"
+        if self.driver.is_corner_failsafe():
+            with self._lock:
+                self._abort_reason = "Corner failsafe triggered"
+            self._stop_event.set()
+            return "Corner failsafe triggered"
+        return None
+
+    def _record_turn(self, goal: str, summary: str) -> None:
+        limit = max(0, int(self.config.session_turn_limit))
+        if limit == 0:
+            self._history.clear()
+            return
+        self._history.append({"role": "user", "content": self.shield.redact_text(goal)})
+        self._history.append({"role": "assistant", "content": self.shield.redact_text(summary)})
+        max_messages = limit * 2
+        if len(self._history) > max_messages:
+            del self._history[:-max_messages]
+
+    def _budget_snapshot(self) -> tuple[int, int]:
+        budget = getattr(self.router, "budget", None)
+        count = int(getattr(budget, "count", 0)) if budget is not None else 0
+        limit = int(getattr(budget, "daily_limit", self.config.daily_request_limit)) if budget is not None else self.config.daily_request_limit
+        return count, limit
+
+    def _vision_enabled(self) -> bool:
+        return bool(self.config.vision_enabled) and not self._text_only
+
+    def _wait_for_confirmation(
+        self,
+        reasons: list[str],
+        actions: list[Action],
+        thought: str,
+        speak: str,
+        model_id: str,
+    ) -> bool:
+        self._confirm_approved = False
+        self._confirm_event.clear()
+        self._set_state(HudState.CONFIRM)
+        self._emit(
+            {
+                "type": "confirm",
+                "reasons": list(reasons),
+                "actions": [a.type for a in actions],
+                "thought": thought,
+                "speak": speak,
+                "model": model_id,
+            }
+        )
+        self.audit.record(
+            {
+                "event": "confirm_requested",
+                "reasons": list(reasons),
+                "actions": [a.type for a in actions],
+                "model": model_id,
+            }
+        )
+        while not self._confirm_event.is_set():
+            if self._check_abort() is not None:
+                return False
+            self._confirm_event.wait(0.05)
+        if self._stop_event.is_set():
+            return False
+        return self._confirm_approved
+
+    def _wait_for_elevated(self, window_title: str, process_name: str) -> bool:
+        self._elevated_resumed = False
+        self._elevated_event.clear()
+        self._set_state(HudState.CONFIRM)
+        self._emit(
+            {
+                "type": "elevated",
+                "window": window_title,
+                "process": process_name,
+                "message": f"Elevated window detected: {window_title}",
+            }
+        )
+        self.audit.record(
+            {
+                "event": "elevated_paused",
+                "window": window_title,
+                "process": process_name,
+            }
+        )
+        while not self._elevated_event.is_set():
+            if self._check_abort() is not None:
+                return False
+            self._elevated_event.wait(0.05)
+        if self._stop_event.is_set():
+            return False
+        return self._elevated_resumed
+
+    def _emit_blocked(self, reason: str, window_title: str) -> None:
+        self.audit.record({"event": "window_blocked", "reason": reason, "window": window_title})
+        self._set_state(HudState.BLOCKED)
+        self._emit({"type": "blocked", "reason": reason, "window": window_title})
+        self._speak("Paused because this window is protected.")
+
+    def _emit_abort(self, reason: str) -> None:
+        self.audit.record({"event": "task_aborted", "reason": reason})
+        self._set_state(HudState.IDLE)
+        self._emit({"type": "done", "message": reason, "aborted": True})
+
+    def run_goal(self, goal: str, override_budget: bool = False) -> None:
+        """Start goal execution on a daemon worker thread."""
+        if self._running.is_set():
+            self._emit({"type": "error", "message": "A task is already running."})
+            return
+        self._worker = threading.Thread(
+            target=self.run_goal_sync,
+            args=(goal, override_budget),
+            name="open-skydive-agent",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def run_goal_sync(self, goal: str, override_budget: bool = False) -> None:
+        """Execute a goal synchronously with task-scoped kill switch, guardrails, and budget caps."""
+        clean_goal = (goal or "").strip()
+        if not clean_goal:
+            self._emit({"type": "error", "message": "Goal cannot be empty."})
+            return
+
+        with self._lock:
+            self._abort_reason = ""
+        self._stop_event.clear()
+        self._confirm_event.clear()
+        self._elevated_event.clear()
+        self._confirm_approved = False
+        self._elevated_resumed = False
+        self._running.set()
+
+        armed = False
+        try:
+            self.driver.arm_kill_switch(self._on_kill_switch, hotkey=self.config.kill_switch_hotkey)
+            armed = True
+            self._set_state(HudState.THINKING)
+            calls_used = 0
+            last_feedback = ""
+            last_batch_no_change = False
+            approved_elevated_hwnd: int | None = None
+            executed_summary: list[str] = []
+
+            while calls_used < self.config.max_calls_per_task:
+                abort_reason = self._check_abort()
+                if abort_reason is not None:
+                    self._emit_abort(abort_reason)
+                    return
+
+                window = self.driver.active_window_info()
+                block_reason = self.shield.is_window_blocked(window)
+                if block_reason is not None:
+                    self._emit_blocked(block_reason, window.title)
+                    return
+
+                is_elevated = window.is_elevated or self.driver.is_elevated(window.hwnd)
+                if is_elevated and window.hwnd != approved_elevated_hwnd:
+                    resumed = self._wait_for_elevated(window.title, window.process_name)
+                    if not resumed:
+                        abort_reason = self._check_abort() or "Cancelled on elevated window"
+                        self._emit_abort(abort_reason)
+                        return
+                    approved_elevated_hwnd = window.hwnd
+                    # Re-check active window after user resumes in case focus shifted.
+                    window = self.driver.active_window_info()
+                    block_reason = self.shield.is_window_blocked(window)
+                    if block_reason is not None:
+                        self._emit_blocked(block_reason, window.title)
+                        return
+
+                self._set_state(HudState.THINKING)
+                obs = self.driver.observe(
+                    include_screenshot=False,
+                    max_nodes=self.config.uia_max_nodes,
+                    max_width=self.config.vision_max_width,
+                    jpeg_quality=self.config.vision_jpeg_quality,
+                )
+                post_obs_block = self.shield.is_window_blocked(obs.window)
+                if post_obs_block is not None:
+                    self._emit_blocked(post_obs_block, obs.window.title)
+                    return
+
+                use_vision = should_escalate_to_vision(
+                    obs,
+                    clean_goal,
+                    min_uia_nodes=self.config.vision_min_uia_nodes,
+                    last_batch_no_change=last_batch_no_change,
+                    vision_enabled=self._vision_enabled(),
+                )
+                if use_vision:
+                    obs = self.driver.observe(
+                        include_screenshot=True,
+                        max_nodes=self.config.uia_max_nodes,
+                        max_width=self.config.vision_max_width,
+                        jpeg_quality=self.config.vision_jpeg_quality,
+                    )
+                    post_vis_block = self.shield.is_window_blocked(obs.window)
+                    if post_vis_block is not None:
+                        self._emit_blocked(post_vis_block, obs.window.title)
+                        return
+
+                messages = build_messages(
+                    clean_goal,
+                    obs,
+                    self._history,
+                    self.shield,
+                    use_vision=use_vision,
+                    last_feedback=last_feedback,
+                )
+
+                calls_used += 1
+                try:
+                    raw_reply, model_id = self.router.chat(
+                        messages,
+                        vision=use_vision,
+                        override_budget=override_budget,
+                    )
+                except BudgetExceededError as exc:
+                    count, limit = self._budget_snapshot()
+                    self.audit.record({"event": "budget_exceeded", "count": count, "limit": limit})
+                    self._set_state(HudState.BLOCKED)
+                    self._emit(
+                        {
+                            "type": "budget",
+                            "message": str(exc),
+                            "count": count,
+                            "limit": limit,
+                        }
+                    )
+                    self._speak("Daily free request limit reached.")
+                    return
+                except NoFreeModelError as exc:
+                    self.audit.record({"event": "no_free_model", "error": str(exc)})
+                    self._set_state(HudState.ERROR)
+                    self._emit({"type": "error", "message": str(exc)})
+                    return
+                except Exception as exc:
+                    msg = self.shield.redact_text(str(exc))
+                    self.audit.record({"event": "router_error", "error": msg})
+                    self._set_state(HudState.ERROR)
+                    self._emit({"type": "error", "message": msg})
+                    return
+
+                try:
+                    plan = parse_plan_response(raw_reply, max_actions=self.config.max_actions_per_batch)
+                except ValueError as exc:
+                    self.audit.record({"event": "invalid_plan_json", "model": model_id, "error": str(exc)})
+                    last_feedback = f"Previous reply was invalid JSON ({exc}). Return ONLY one valid JSON object."
+                    self._emit(
+                        {
+                            "type": "step",
+                            "message": f"Retrying after invalid JSON: {exc}",
+                            "model": model_id,
+                            "call": calls_used,
+                        }
+                    )
+                    continue
+
+                if plan.speak:
+                    self._speak(plan.speak)
+
+                decision = evaluate_batch(
+                    plan.actions,
+                    obs.elements,
+                    model_requires_confirm=plan.requires_confirm,
+                    confirm_gate_enabled=self.config.confirm_gate_enabled,
+                )
+                if decision.hard_block:
+                    reason = "; ".join(decision.reasons) or "Action blocked by local guardrails"
+                    self.audit.record({"event": "guardrail_block", "reasons": list(decision.reasons)})
+                    self._set_state(HudState.BLOCKED)
+                    self._emit({"type": "blocked", "reason": reason, "window": obs.window.title})
+                    return
+
+                if decision.requires_confirm:
+                    approved = self._wait_for_confirmation(
+                        decision.reasons,
+                        plan.actions,
+                        plan.thought,
+                        plan.speak,
+                        model_id,
+                    )
+                    if not approved:
+                        abort_reason = self._check_abort() or "Cancelled by user"
+                        self._emit_abort(abort_reason)
+                        return
+
+                self._set_state(HudState.ACTING)
+                pre_hwnd = obs.window.hwnd
+                has_ui_actions = any(a.type not in ("done", "ask_user") for a in plan.actions)
+                baseline_hash = self.driver.region_hash(obs.window.rect) if has_ui_actions else obs.region_hash
+                diverged = False
+                ran_action = False
+                count, limit = self._budget_snapshot()
+
+                for idx, action in enumerate(plan.actions):
+                    abort_reason = self._check_abort()
+                    if abort_reason is not None:
+                        self._emit_abort(abort_reason)
+                        return
+
+                    if action.type == "done":
+                        msg = action.message or plan.speak or "Done"
+                        self._record_turn(clean_goal, msg)
+                        self.audit.record({"event": "task_done", "message": msg, "model": model_id, "calls": calls_used})
+                        self._set_state(HudState.DONE)
+                        self._emit({"type": "done", "message": msg, "model": model_id, "count": count, "limit": limit})
+                        return
+
+                    if action.type == "ask_user":
+                        question = action.question or plan.speak or "Please clarify how to proceed."
+                        self._record_turn(clean_goal, f"Asked user: {question}")
+                        self.audit.record({"event": "ask_user", "question": question, "model": model_id})
+                        self._set_state(HudState.IDLE)
+                        self._emit(
+                            {
+                                "type": "done",
+                                "message": question,
+                                "question": question,
+                                "ask_user": True,
+                                "model": model_id,
+                                "count": count,
+                                "limit": limit,
+                            }
+                        )
+                        return
+
+                    self.driver.execute(action, obs.elements)
+                    ran_action = True
+                    executed_summary.append(action.type)
+                    self.audit.record(
+                        {
+                            "event": "action_executed",
+                            "action": action.type,
+                            "target_id": action.target_id,
+                            "model": model_id,
+                            "call": calls_used,
+                        }
+                    )
+                    self._emit(
+                        {
+                            "type": "step",
+                            "action": action.type,
+                            "thought": plan.thought,
+                            "speak": plan.speak,
+                            "model": model_id,
+                            "call": calls_used,
+                            "count": count,
+                            "limit": limit,
+                        }
+                    )
+
+                    remaining_ui = any(a.type not in ("done", "ask_user") for a in plan.actions[idx + 1 :])
+                    if remaining_ui:
+                        cur_win = self.driver.active_window_info()
+                        cur_hash = self.driver.region_hash(obs.window.rect)
+                        if cur_win.hwnd != pre_hwnd or (baseline_hash and cur_hash and cur_hash != baseline_hash):
+                            diverged = True
+                            last_feedback = (
+                                f"Batch aborted after step {idx + 1} ({action.type}): "
+                                "foreground window or screen content changed unexpectedly."
+                            )
+                            self.audit.record(
+                                {
+                                    "event": "batch_aborted_divergence",
+                                    "step": idx + 1,
+                                    "action": action.type,
+                                    "hwnd_changed": cur_win.hwnd != pre_hwnd,
+                                    "hash_changed": bool(baseline_hash and cur_hash and cur_hash != baseline_hash),
+                                }
+                            )
+                            self._emit({"type": "step", "message": last_feedback, "model": model_id})
+                            break
+
+                if plan.done and not diverged:
+                    msg = plan.speak or "Done"
+                    self._record_turn(clean_goal, msg)
+                    self.audit.record({"event": "task_done", "message": msg, "model": model_id, "calls": calls_used})
+                    self._set_state(HudState.DONE)
+                    self._emit({"type": "done", "message": msg, "model": model_id, "count": count, "limit": limit})
+                    return
+
+                if ran_action and not diverged:
+                    after_hash = self.driver.region_hash(obs.window.rect)
+                    last_batch_no_change = bool(baseline_hash and after_hash and after_hash == baseline_hash)
+                    last_feedback = f"Executed {', '.join(executed_summary[-self.config.max_actions_per_batch:])}."
+                elif not diverged:
+                    last_batch_no_change = False
+                    last_feedback = "No actions were executed."
+                else:
+                    last_batch_no_change = False
+
+            msg = f"Reached max calls per task ({self.config.max_calls_per_task})."
+            self.audit.record({"event": "max_calls_reached", "calls": calls_used})
+            self._set_state(HudState.ERROR)
+            self._emit({"type": "error", "message": msg})
+        finally:
+            if armed:
+                self.driver.disarm_kill_switch()
+            self._running.clear()
+
+    def approve_confirmation(self) -> None:
+        """Approve a paused confirmation gate and resume batch execution."""
+        self._confirm_approved = True
+        self._confirm_event.set()
+
+    def cancel_confirmation(self) -> None:
+        """Reject a paused confirmation gate and stop the current task."""
+        self._confirm_approved = False
+        self._confirm_event.set()
+
+    def resume_elevated(self) -> None:
+        """Acknowledge an elevated foreground window and resume observation."""
+        self._elevated_resumed = True
+        self._elevated_event.set()
+
+    def stop(self) -> None:
+        """Request immediate stop of the active task and wake any paused gate."""
+        with self._lock:
+            if not self._abort_reason:
+                self._abort_reason = "Stopped by user"
+        self._stop_event.set()
+        self._confirm_event.set()
+        self._elevated_event.set()
+        if self.tts is not None:
+            self.tts.stop()
+
+    def set_text_only(self, enabled: bool) -> None:
+        """Toggle text-only UIA mode (disables screenshot escalation when True)."""
+        self._text_only = bool(enabled)
+
+    def set_muted(self, muted: bool) -> None:
+        """Mute or unmute offline SAPI5 speech output."""
+        if self.tts is not None:
+            self.tts.set_enabled(not muted)
+
+    def clear_session(self) -> None:
+        """Clear the in-memory rolling session turn history."""
+        self._history.clear()
