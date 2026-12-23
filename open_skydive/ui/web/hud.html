@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Skydive</title>
+  <link rel="stylesheet" href="hud.css">
+</head>
+<body data-state="idle">
+  <div id="hud-root" class="hud-root">
+    <!-- Top-center horizontal dock: avatar badge + tiny pill -->
+    <div class="hud-row">
+      <button
+        id="avatar-btn"
+        class="avatar-badge"
+        type="button"
+        title="Switch companion avatar"
+        aria-label="Switch companion avatar"
+        aria-expanded="false"
+        aria-controls="avatar-popover"
+      >
+        <span class="avatar-rim" aria-hidden="true"></span>
+        <span class="avatar-clip">
+          <img id="avatar-img-a" class="avatar-layer" alt="" draggable="false">
+          <img id="avatar-img-b" class="avatar-layer" alt="" draggable="false">
+          <svg id="avatar-fallback" class="avatar-fallback" viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <linearGradient id="fb-grad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.9"/>
+                <stop offset="100%" stop-color="#818cf8" stop-opacity="0.9"/>
+              </linearGradient>
+            </defs>
+            <circle cx="32" cy="32" r="30" fill="#111520"/>
+            <circle cx="32" cy="25" r="10" fill="url(#fb-grad)"/>
+            <path d="M16 50c2-9 9-14 16-14s14 5 16 14" fill="url(#fb-grad)" opacity="0.85"/>
+          </svg>
+        </span>
+        <span class="avatar-dot" aria-hidden="true"></span>
+      </button>
+
+      <div id="pill-shell" class="pill-shell">
+        <span class="pill-spin-rim" aria-hidden="true"></span>
+        <span class="pill-shield-sweep" aria-hidden="true"></span>
+        <span class="pill-sparkles" aria-hidden="true">
+          <i class="sp sp-1"></i>
+          <i class="sp sp-2"></i>
+          <i class="sp sp-3"></i>
+        </span>
+
+        <div id="pill" class="pill">
+          <span class="drag-grip pywebview-drag-region" title="Drag HUD" aria-hidden="true">
+            <svg viewBox="0 0 8 14" width="6" height="12">
+              <circle cx="2" cy="3" r="1.1"/><circle cx="6" cy="3" r="1.1"/>
+              <circle cx="2" cy="7" r="1.1"/><circle cx="6" cy="7" r="1.1"/>
+              <circle cx="2" cy="11" r="1.1"/><circle cx="6" cy="11" r="1.1"/>
+            </svg>
+          </span>
+
+          <button
+            id="mic-btn"
+            class="icon-btn mic-btn"
+            type="button"
+            title="Hold to speak (push-to-talk)"
+            aria-label="Push to talk microphone"
+          >
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+          </button>
+
+          <div class="center-slot">
+            <input
+              id="goal-input"
+              class="goal-input"
+              type="text"
+              placeholder="Ask Skydive..."
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Command input"
+            >
+            <canvas id="wave-canvas" class="wave-canvas" width="136" height="22" aria-hidden="true"></canvas>
+            <div id="status-ticker" class="status-ticker" aria-live="polite"></div>
+          </div>
+
+          <button
+            id="stop-btn"
+            class="icon-btn stop-btn hidden"
+            type="button"
+            title="Stop task (F12)"
+            aria-label="Stop running task"
+          >
+            <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor">
+              <rect x="5" y="5" width="14" height="14" rx="2.5"/>
+            </svg>
+          </button>
+
+          <button
+            id="text-only-btn"
+            class="icon-btn toggle-btn"
+            type="button"
+            title="Text-Only mode (disable screenshots)"
+            aria-label="Toggle text-only mode"
+            aria-pressed="false"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/>
+              <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/>
+              <line x1="1" y1="1" x2="23" y2="23"/>
+            </svg>
+          </button>
+
+          <button
+            id="mute-btn"
+            class="icon-btn toggle-btn"
+            type="button"
+            title="Mute offline voice replies"
+            aria-label="Toggle mute"
+            aria-pressed="false"
+          >
+            <svg id="mute-icon-on" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+            </svg>
+            <svg id="mute-icon-off" class="hidden" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <line x1="23" y1="9" x2="17" y2="15"/>
+              <line x1="17" y1="9" x2="23" y2="15"/>
+            </svg>
+          </button>
+
+          <button
+            id="budget-btn"
+            class="budget-chip"
+            type="button"
+            title="Daily free requests — click for live log & audit"
+            aria-label="Toggle log drawer"
+            aria-expanded="false"
+          >0/50</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Compact 1-click avatar pack switcher popover -->
+    <div id="avatar-popover" class="popover hidden" role="menu" aria-label="Avatar packs">
+      <div class="popover-title">Companion</div>
+      <div id="avatar-pack-list" class="avatar-pack-list"></div>
+    </div>
+
+    <!-- Downward expanding drawer -->
+    <div id="drawer" class="drawer hidden" role="region" aria-label="HUD details">
+      <!-- First-run privacy notice -->
+      <section id="card-privacy" class="drawer-card card-privacy hidden">
+        <div class="card-head">
+          <span class="card-badge badge-cyan">Privacy First</span>
+          <button id="privacy-dismiss-btn" class="text-btn" type="button">Got it</button>
+        </div>
+        <p class="card-text">
+          Enable Zero Data Retention &amp; disable prompt logging at
+          <strong>openrouter.ai/settings/privacy</strong>, and cap your API key spend limit at <strong>$0</strong>.
+        </p>
+      </section>
+
+      <!-- Guardrail confirmation gate -->
+      <section id="card-confirm" class="drawer-card card-amber hidden">
+        <div class="card-head">
+          <span class="card-badge badge-amber">Confirm Action</span>
+          <span id="confirm-model" class="card-meta"></span>
+        </div>
+        <p id="confirm-message" class="card-text"></p>
+        <ul id="confirm-reasons" class="reason-list"></ul>
+        <div class="card-actions">
+          <button id="confirm-cancel-btn" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="confirm-allow-btn" class="btn btn-amber" type="button">Allow</button>
+        </div>
+      </section>
+
+      <!-- Elevated window pause -->
+      <section id="card-elevated" class="drawer-card card-amber hidden">
+        <div class="card-head">
+          <span class="card-badge badge-amber">Elevated Window</span>
+        </div>
+        <p id="elevated-message" class="card-text"></p>
+        <div class="card-actions">
+          <button id="elevated-cancel-btn" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="elevated-resume-btn" class="btn btn-amber" type="button">Resume</button>
+        </div>
+      </section>
+
+      <!-- Blocked / Budget / Error banner -->
+      <section id="card-notice" class="drawer-card hidden">
+        <div class="card-head">
+          <span id="notice-badge" class="card-badge badge-rose">Notice</span>
+          <button id="notice-dismiss-btn" class="text-btn" type="button">Dismiss</button>
+        </div>
+        <p id="notice-message" class="card-text"></p>
+      </section>
+
+      <!-- Live action log & audit peek -->
+      <section id="card-log" class="drawer-card card-log hidden">
+        <div class="tab-bar">
+          <button id="tab-log" class="tab-btn is-active" type="button">Activity</button>
+          <button id="tab-audit" class="tab-btn" type="button">Audit</button>
+          <span class="tab-spacer"></span>
+          <button id="clear-btn" class="text-btn" type="button" title="Clear session history">Clear</button>
+          <button id="quit-btn" class="text-btn text-danger" type="button" title="Quit Open Skydive">Quit</button>
+        </div>
+        <div id="log-panel" class="scroll-panel">
+          <div class="empty-hint">No actions yet.</div>
+        </div>
+        <div id="audit-panel" class="scroll-panel hidden">
+          <div class="empty-hint">No audit entries.</div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="hud.js"></script>
+</body>
+</html>
