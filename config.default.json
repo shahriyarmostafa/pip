@@ -1,0 +1,42 @@
+{
+  "daily_request_limit": 50,
+  "max_calls_per_task": 8,
+  "max_actions_per_batch": 5,
+  "catalog_cache_ttl_seconds": 21600,
+  "session_turn_limit": 5,
+  "vision_max_width": 1280,
+  "vision_jpeg_quality": 70,
+  "uia_max_nodes": 120,
+  "vision_min_uia_nodes": 8,
+  "kill_switch_hotkey": "F12",
+  "confirm_gate_enabled": true,
+  "vision_enabled": true,
+  "tts_enabled": true,
+  "wipe_logs_on_exit": false,
+  "active_avatar": "sakura",
+  "text_model_priority": [],
+  "vision_model_priority": [],
+  "blocked_window_titles": [
+    "bitwarden",
+    "1password",
+    "keepass",
+    "lastpass",
+    "dashlane",
+    "inprivate",
+    "incognito",
+    "private browsing",
+    "credential manager",
+    "metamask",
+    "phantom wallet",
+    "bank",
+    "online banking"
+  ],
+  "blocked_processes": [
+    "bitwarden.exe",
+    "1password.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "lastpass.exe",
+    "dashlane.exe"
+  ]
+}
