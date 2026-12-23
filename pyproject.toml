@@ -10,7 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
   "httpx",
   "pillow",
-  "pywebview",
+  "PySide6",
   "uiautomation",
   "mss",
   "pyttsx3",

@@ -213,36 +213,40 @@ def test_web_assets_are_zero_bundler_and_follow_motion_rules() -> None:
     assert "openrouter.ai/settings/privacy" in html
 
 
-def test_apply_winforms_transparency_sets_colorkey_and_default_bg(monkeypatch) -> None:
-    import sys
-    import types
-    from open_skydive.main import _apply_winforms_transparency
+def test_qt_hud_translucent_and_handles_events_offscreen(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from open_skydive.ui.qt_hud import SkydiveHudWindow
 
-    fake_color_cls = types.SimpleNamespace(
-        FromArgb=lambda a, r, g, b: ("argb", a, r, g, b),
-        Transparent=("transparent",),
-    )
-    fake_system = types.ModuleType("System")
-    fake_system.Action = lambda fn: fn
-    fake_drawing = types.ModuleType("System.Drawing")
-    fake_drawing.Color = fake_color_cls
-    monkeypatch.setitem(sys.modules, "System", fake_system)
-    monkeypatch.setitem(sys.modules, "System.Drawing", fake_drawing)
+    qt_app = QApplication.instance() or QApplication([])
+    app = build_app(base_dir=tmp_path)
+    try:
+        hud = SkydiveHudWindow(app)
+        assert hud.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is True
+        assert bool(hud.windowFlags() & Qt.WindowType.FramelessWindowHint) is True
 
-    class FakeWebView:
-        DefaultBackgroundColor = None
+        for st in ("thinking", "acting", "done", "blocked", "error", "idle"):
+            hud._handle_event({"type": "state", "state": st})
+            assert hud._state == st
 
-    class FakeForm:
-        InvokeRequired = False
-        BackColor = None
-        TransparencyKey = None
-        webview = FakeWebView()
+        hud._handle_event({"type": "confirm", "model": "m:free", "speak": "Proceed?", "reasons": ["shell"]})
+        assert hud.confirm_card.isHidden() is False
+        hud._handle_event({"type": "done", "message": "ok", "ask_user": True})
+        assert hud._state == "idle"
+        assert hud.notice_card.isHidden() is False
 
-    form = FakeForm()
-    window = types.SimpleNamespace(native=form)
-    assert _apply_winforms_transparency(window) is True
-    assert form.BackColor == ("argb", 255, 1, 2, 3)
-    assert form.TransparencyKey == ("argb", 255, 1, 2, 3)
-    assert form.webview.DefaultBackgroundColor == ("transparent",)
+        submitted = []
+        app.bridge.submit_goal = lambda text: submitted.append(text) or {"ok": True}
+        hud.goal_input.setText("open notepad")
+        hud._submit_goal()
+        assert submitted == ["open notepad"]
+        hud.tray.hide()
+        hud.close()
+    finally:
+        app.tts.close()
+        app.router.close()
+        app.audit.close()
+    qt_app.processEvents()
 
 

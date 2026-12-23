@@ -95,6 +95,7 @@ class HudBridge:
         self._state_dir = Path(state_dir) if state_dir is not None else self._config_path.parent / "state"
         self._on_quit = on_quit
         self._window: Any = None
+        self._event_sink: Callable[[dict[str, Any]], None] | None = None
         self._lock = threading.Lock()
         self._text_only = False
         self._muted = not bool(getattr(agent.config, "tts_enabled", True))
@@ -121,10 +122,22 @@ class HudBridge:
         """Attach the live pywebview window so Python events can push to JS."""
         self._attach_window(window)
 
-    def push_event(self, event: dict[str, Any]) -> None:
-        """Push a structured event dict from AgentController/bridge to hud.js."""
+    def set_event_sink(self, sink: Callable[[dict[str, Any]], None] | None) -> None:
+        """Attach a native UI callback (e.g., Qt Signal.emit) receiving event dicts."""
         with self._lock:
+            self._event_sink = sink
+
+    def push_event(self, event: dict[str, Any]) -> None:
+        """Push a structured event dict from AgentController/bridge to the live HUD."""
+        with self._lock:
+            sink = self._event_sink
             window = self._window
+        if sink is not None:
+            try:
+                sink(event)
+            except Exception:
+                pass
+            return
         if window is None:
             return
         payload = json.dumps(event, ensure_ascii=False)

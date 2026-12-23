@@ -129,67 +129,23 @@ def _primary_screen_width() -> int:
     return 1920
 
 
-def _apply_winforms_transparency(window: object) -> bool:
-    """Apply WinForms TransparencyKey colorkey so the host Form is truly invisible."""
-    form = getattr(window, "native", None)
-    if form is None:
-        return False
-    try:
-        import System
-        from System.Drawing import Color
-
-        key = Color.FromArgb(255, 1, 2, 3)
-
-        def _apply() -> None:
-            form.BackColor = key
-            form.TransparencyKey = key
-            wv = getattr(form, "webview", None)
-            if wv is not None:
-                wv.DefaultBackgroundColor = Color.Transparent
-
-        if getattr(form, "InvokeRequired", False):
-            form.Invoke(System.Action(_apply))
-        else:
-            _apply()
-        return True
-    except Exception:
-        return False
-
-
 def main(base_dir: Path | None = None) -> None:
-    """Launch the top-center frameless transparent WebView2 HUD."""
+    """Launch the top-center frameless truly transparent PySide6 (Qt 6) HUD."""
     from open_skydive.driver import win32_input
 
     if sys.platform == "win32":
         win32_input.ensure_dpi_awareness()
 
-    import webview
+    from PySide6.QtWidgets import QApplication
+    from open_skydive.ui.qt_hud import SkydiveHudWindow
 
+    qt_app = QApplication.instance() or QApplication(sys.argv)
+    qt_app.setQuitOnLastWindowClosed(False)
     app = build_app(base_dir=base_dir)
-    screen_w = _primary_screen_width()
-    x = max(0, (screen_w - _HUD_WIDTH) // 2)
-    initial_height = 240 if app.bridge.get_initial_state()["show_privacy_notice"] else _HUD_COLLAPSED_HEIGHT
-
-    window = webview.create_window(
-        title="Open Skydive",
-        url=_HUD_HTML.resolve().as_uri(),
-        js_api=app.bridge,
-        width=_HUD_WIDTH,
-        height=initial_height,
-        x=x,
-        y=_HUD_TOP_MARGIN,
-        frameless=True,
-        transparent=True,
-        shadow=False,
-        on_top=True,
-        easy_drag=False,
-        resizable=False,
-    )
-    app.bridge.attach_window(window)
-    window.events.shown += lambda: _apply_winforms_transparency(window)
-    window.events.loaded += lambda: _apply_winforms_transparency(window)
+    hud = SkydiveHudWindow(app)
+    hud.show()
     try:
-        webview.start(debug=False)
+        qt_app.exec()
     finally:
         app.agent.stop()
         worker = app.agent._worker
