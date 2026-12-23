@@ -165,6 +165,20 @@ def test_mic_start_reports_friendly_error_when_voice_missing(tmp_path: Path) -> 
     window.evaluate_js.assert_called()
 
 
+def test_mic_stop_when_not_recording_does_not_clear_error(tmp_path: Path) -> None:
+    bridge, _agent, _audit, _config_path = _make_bridge(tmp_path)
+    window = MagicMock()
+    bridge.attach_window(window)
+
+    start_res = bridge.mic_start()
+    assert start_res["ok"] is False
+    window.evaluate_js.reset_mock()
+
+    stop_res = bridge.mic_stop()
+    assert stop_res["ok"] is True
+    window.evaluate_js.assert_not_called()
+
+
 def test_build_app_creates_container_without_gui_loop(tmp_path: Path) -> None:
     app = build_app(base_dir=tmp_path)
     try:

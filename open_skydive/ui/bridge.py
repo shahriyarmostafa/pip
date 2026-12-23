@@ -220,13 +220,13 @@ class HudBridge:
 
     def mic_stop(self) -> dict[str, Any]:
         """Stop recording and transcribe draft text on a background thread."""
+        if not self._recording:
+            return {"ok": True}
         stt = getattr(self._agent, "stt", None)
         if stt is None or not stt.available():
             self._recording = False
             self.push_event({"type": "state", "state": HudState.IDLE.value})
             return {"ok": False, "error": _VOICE_MISSING_MSG}
-        if not self._recording:
-            return {"ok": True}
         self._recording = False
         self.push_event({"type": "state", "state": HudState.THINKING.value})
 

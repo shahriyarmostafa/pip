@@ -136,12 +136,14 @@
     const incoming = state.activeLayer === "a" ? el.avatarB : el.avatarA;
     const outgoing = state.activeLayer === "a" ? el.avatarA : el.avatarB;
     incoming.onload = () => {
+      if (state.currentAvatarUrl !== url) return;
       incoming.classList.add("is-visible");
       outgoing.classList.remove("is-visible");
       el.avatarFallback.classList.add("is-hidden");
       state.activeLayer = incoming === el.avatarA ? "a" : "b";
     };
     incoming.onerror = () => {
+      if (state.currentAvatarUrl !== url) return;
       incoming.classList.remove("is-visible");
       if (!outgoing.classList.contains("is-visible")) {
         el.avatarFallback.classList.remove("is-hidden");

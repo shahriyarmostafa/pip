@@ -30,11 +30,13 @@ SWP_SHOWWINDOW = 0x0040
 PS_SOLID = 0
 HOLLOW_BRUSH = 5
 
+_ERROR_CLASS_ALREADY_EXISTS = 1410
 _COLOR_KEY = 0x00010001  # Near-black BGR colorkey (avoids pure black aliasing issues).
 _RING_COLOR = 0x0099D334  # Emerald #34d399 in Win32 COLORREF (0x00BBGGRR).
 _CLASS_NAME = "OpenSkydiveTargetOverlay"
 
 _class_lock = threading.Lock()
+_sigs_configured = False
 _class_registered = False
 
 
@@ -62,6 +64,8 @@ def _configure_win32_sigs(
 ) -> None:
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+    kernel32.GetLastError.argtypes = []
+    kernel32.GetLastError.restype = wintypes.DWORD
 
     user32.DefWindowProcW.argtypes = [
         wintypes.HWND,
@@ -137,10 +141,18 @@ def _configure_win32_sigs(
     gdi32.DeleteObject.restype = wintypes.BOOL
 
 
-def _ensure_window_class(user32: ctypes.WinDLL, kernel32: ctypes.WinDLL) -> int:
-    global _class_registered
-    hinst = kernel32.GetModuleHandleW(None)
+def _ensure_window_class(
+    user32: ctypes.WinDLL,
+    gdi32: ctypes.WinDLL,
+    kernel32: ctypes.WinDLL,
+) -> int:
+    global _sigs_configured, _class_registered
     with _class_lock:
+        if not _sigs_configured:
+            _configure_win32_sigs(user32, gdi32, kernel32)
+            _sigs_configured = True
+
+        hinst = kernel32.GetModuleHandleW(None)
         if _class_registered:
             return hinst
 
@@ -150,7 +162,9 @@ def _ensure_window_class(user32: ctypes.WinDLL, kernel32: ctypes.WinDLL) -> int:
         wc.lpfnWndProc = wnd_proc
         wc.hInstance = hinst
         wc.lpszClassName = _CLASS_NAME
-        user32.RegisterClassExW(ctypes.byref(wc))
+        atom = user32.RegisterClassExW(ctypes.byref(wc))
+        if not atom and kernel32.GetLastError() != _ERROR_CLASS_ALREADY_EXISTS:
+            return 0
         _class_registered = True
     return hinst
 
@@ -184,8 +198,9 @@ class TargetOverlay:
 
         hwnd = 0
         try:
-            _configure_win32_sigs(user32, gdi32, kernel32)
-            hinst = _ensure_window_class(user32, kernel32)
+            hinst = _ensure_window_class(user32, gdi32, kernel32)
+            if not hinst:
+                return
             pad = 18
             win_w = width + pad * 2
             win_h = height + pad * 2
@@ -196,7 +211,7 @@ class TargetOverlay:
                 EX_STYLE_FLAGS,
                 _CLASS_NAME,
                 "",
-                WS_POPUP | WS_VISIBLE,
+                WS_POPUP,
                 left,
                 top,
                 win_w,
