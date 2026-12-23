@@ -52,11 +52,23 @@ class AgentController:
         self._history: list[dict[str, str]] = []
         self._worker: threading.Thread | None = None
 
+    def _scrub(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.shield.redact_text(value)
+        if isinstance(value, dict):
+            return {
+                (self.shield.redact_text(k) if isinstance(k, str) else k): self._scrub(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [self._scrub(item) for item in value]
+        return value
+
     def _emit(self, event: dict[str, Any]) -> None:
         if self._on_event is None:
             return
         try:
-            self._on_event(event)
+            self._on_event(self._scrub(event))
         except Exception:
             pass
 
@@ -185,32 +197,43 @@ class AgentController:
 
     def run_goal(self, goal: str, override_budget: bool = False) -> None:
         """Start goal execution on a daemon worker thread."""
-        if self._running.is_set():
+        with self._lock:
+            if self._running.is_set():
+                already_running = True
+            else:
+                already_running = False
+                self._running.set()
+        if already_running:
             self._emit({"type": "error", "message": "A task is already running."})
             return
-        self._worker = threading.Thread(
-            target=self.run_goal_sync,
-            args=(goal, override_budget),
-            name="open-skydive-agent",
-            daemon=True,
-        )
-        self._worker.start()
+        try:
+            self._worker = threading.Thread(
+                target=self.run_goal_sync,
+                args=(goal, override_budget),
+                name="open-skydive-agent",
+                daemon=True,
+            )
+            self._worker.start()
+        except Exception:
+            self._running.clear()
+            raise
 
     def run_goal_sync(self, goal: str, override_budget: bool = False) -> None:
         """Execute a goal synchronously with task-scoped kill switch, guardrails, and budget caps."""
         clean_goal = (goal or "").strip()
         if not clean_goal:
+            self._running.clear()
             self._emit({"type": "error", "message": "Goal cannot be empty."})
             return
 
         with self._lock:
             self._abort_reason = ""
+            self._running.set()
         self._stop_event.clear()
         self._confirm_event.clear()
         self._elevated_event.clear()
         self._confirm_approved = False
         self._elevated_resumed = False
-        self._running.set()
 
         armed = False
         try:
@@ -366,6 +389,12 @@ class AgentController:
                         abort_reason = self._check_abort() or "Cancelled by user"
                         self._emit_abort(abort_reason)
                         return
+                    # Re-check active window after confirmation in case focus shifted while waiting.
+                    post_confirm_win = self.driver.active_window_info()
+                    post_confirm_block = self.shield.is_window_blocked(post_confirm_win)
+                    if post_confirm_block is not None:
+                        self._emit_blocked(post_confirm_block, post_confirm_win.title)
+                        return
 
                 self._set_state(HudState.ACTING)
                 pre_hwnd = obs.window.hwnd
@@ -477,9 +506,13 @@ class AgentController:
             self._set_state(HudState.ERROR)
             self._emit({"type": "error", "message": msg})
         finally:
-            if armed:
-                self.driver.disarm_kill_switch()
-            self._running.clear()
+            try:
+                if armed:
+                    self.driver.disarm_kill_switch()
+            except Exception:
+                pass
+            finally:
+                self._running.clear()
 
     def approve_confirmation(self) -> None:
         """Approve a paused confirmation gate and resume batch execution."""

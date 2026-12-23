@@ -299,3 +299,65 @@ def test_optional_stt_reports_missing_gracefully(monkeypatch):
     assert stt.available() is False
     with pytest.raises(RuntimeError, match="voice"):
         stt.start_recording()
+
+
+def test_agent_redacts_secrets_in_emitted_confirm_reasons(tmp_path):
+    events = []
+    secret = "sk-or-v1-secret-token-1234567890"
+    drv = FakeDriver()
+    router = FakeRouter([
+        f'{{"thought":"run {secret}","speak":"using {secret}","actions":[{{"type":"open_app","app":"powershell.exe -c {secret}"}}],"done":true}}'
+    ])
+    agent = _make_agent(tmp_path, drv, router, events)
+    t = threading.Thread(target=agent.run_goal_sync, args=("run cmd",))
+    t.start()
+    for _ in range(100):
+        if any(e["type"] == "confirm" for e in events):
+            break
+        threading.Event().wait(0.01)
+    agent.cancel_confirmation()
+    t.join(timeout=2)
+    confirm_events = [e for e in events if e["type"] == "confirm"]
+    assert len(confirm_events) == 1
+    assert secret not in str(confirm_events[0])
+    assert "[REDACTED]" in str(confirm_events[0]["reasons"])
+
+
+def test_agent_blocks_when_focus_moves_to_blocked_window_during_confirm(tmp_path):
+    events = []
+    normal = WindowInfo(1, "draft.txt - Notepad", "notepad.exe", Rect(0, 0, 800, 600))
+    blocked = WindowInfo(2, "Bitwarden", "bitwarden.exe", Rect(0, 0, 500, 500))
+    drv = FakeDriver(window=normal)
+    router = FakeRouter([
+        '{"thought":"run","actions":[{"type":"open_app","app":"powershell.exe"}],"done":true}'
+    ])
+    agent = _make_agent(tmp_path, drv, router, events)
+    t = threading.Thread(target=agent.run_goal_sync, args=("open ps",))
+    t.start()
+    for _ in range(100):
+        if any(e["type"] == "confirm" for e in events):
+            break
+        threading.Event().wait(0.01)
+    drv._window = blocked
+    agent.approve_confirmation()
+    t.join(timeout=2)
+    assert drv.executed == []
+    assert any(e["type"] == "blocked" for e in events)
+    assert any(e.get("state") == HudState.BLOCKED.value for e in events if e["type"] == "state")
+
+
+def test_agent_clears_running_even_if_disarm_raises(tmp_path):
+    class RaisingDisarmDriver(FakeDriver):
+        def disarm_kill_switch(self):
+            super().disarm_kill_switch()
+            raise RuntimeError("disarm boom")
+
+    events = []
+    drv = RaisingDisarmDriver()
+    router = FakeRouter([
+        '{"thought":"done","actions":[{"type":"done","message":"ok"}],"done":true}'
+    ])
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("test disarm")
+    assert agent._running.is_set() is False
+    assert drv.disarm_calls == 1
