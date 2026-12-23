@@ -1,0 +1,227 @@
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from open_skydive.config import load_config
+from open_skydive.privacy import AuditLogger, PrivacyShield
+from open_skydive.router import (
+    BudgetExceededError,
+    BudgetTracker,
+    NoFreeModelError,
+    OpenRouterClient,
+    is_zero_priced,
+    partition_free_models,
+)
+
+
+def test_is_zero_priced_strict_decimal():
+    assert is_zero_priced({"id": "a:free", "pricing": {"prompt": "0", "completion": "0"}}) is True
+    assert is_zero_priced({"id": "b:free", "pricing": {"prompt": "0.0", "completion": "0.00"}}) is True
+    assert is_zero_priced({"id": "c:free", "pricing": {"prompt": "0.0000001", "completion": "0"}}) is False
+    assert is_zero_priced({"id": "d:free", "pricing": {"prompt": "0"}}) is False
+    assert is_zero_priced({"id": "e:free", "pricing": None}) is False
+    assert is_zero_priced({"id": "f:free", "pricing": {"prompt": "invalid", "completion": "0"}}) is False
+    assert is_zero_priced({"id": "g:free", "pricing": {"prompt": "NaN", "completion": "0"}}) is False
+    assert is_zero_priced({"id": "h:free", "pricing": {"prompt": "Infinity", "completion": "0"}}) is False
+    assert is_zero_priced({"id": "i:free", "pricing": {"prompt": False, "completion": 0}}) is False
+    assert is_zero_priced({"id": "j:free"}) is False
+
+
+def test_partition_free_models_honors_priority_and_modality():
+    raw = [
+        {"id": "paid/gpt:free", "pricing": {"prompt": "0.01", "completion": "0"}, "architecture": {"input_modalities": ["text", "image"]}},
+        {"id": "meta/t1:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+        {"id": "meta/t2:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+        {"id": "nv/v1:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text", "image"]}},
+    ]
+    text_pool, vision_pool = partition_free_models(raw, ["meta/t2:free"], [])
+    assert text_pool[0] == "meta/t2:free"
+    assert "paid/gpt:free" not in text_pool and "paid/gpt:free" not in vision_pool
+    assert vision_pool == ["nv/v1:free"]
+
+
+def test_partition_free_models_prefers_free_suffix_on_ties():
+    raw = [
+        {"id": "vendor/plain-zero", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+        {"id": "vendor/tagged:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+    ]
+    text_pool, _ = partition_free_models(raw, [], [])
+    assert text_pool == ["vendor/tagged:free", "vendor/plain-zero"]
+
+
+def test_budget_tracker_cap_and_utc_rollover(tmp_path: Path):
+    p = tmp_path / "budget.json"
+    b = BudgetTracker(p, daily_limit=2)
+    assert b.count == 0
+    assert b.remaining == 2
+    assert b.consume() == 1
+    assert b.remaining == 1
+    assert b.consume() == 2
+    assert b.remaining == 0
+    with pytest.raises(BudgetExceededError):
+        b.consume()
+    assert b.consume(override=True) == 3
+    assert b.remaining == 0
+
+    p.write_text(json.dumps({"date": "1999-01-01", "count": 50}), encoding="utf-8")
+    rolled = BudgetTracker(p, daily_limit=2)
+    assert rolled.count == 0
+    assert rolled.remaining == 2
+
+
+def test_router_rotates_on_429_and_enforces_openrouter_only(tmp_path: Path):
+    calls = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert str(req.url).startswith("https://openrouter.ai/api/v1/")
+        calls.append((req.method, req.url.path, json.loads(req.content)["model"] if req.content else None))
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [
+                {"id": "m/one:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+                {"id": "m/two:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+            ]})
+        if json.loads(req.content)["model"] == "m/one:free":
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"done": true, "actions": []}'}}]})
+
+    cfg = load_config(tmp_path)
+    client = OpenRouterClient(cfg, "sk-or-test", tmp_path / "state", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert client.BASE_URL == "https://openrouter.ai/api/v1"
+    content, model_id = client.chat([{"role": "user", "content": "hi"}], vision=False)
+    assert model_id == "m/two:free"
+    assert '"done": true' in content
+    assert client.budget.count == 2
+    # Second call skips cooled-down m/one:free
+    _, model_id2 = client.chat([{"role": "user", "content": "hi"}], vision=False)
+    assert model_id2 == "m/two:free"
+    assert calls[-1][2] == "m/two:free"
+
+
+def test_router_raises_when_no_free_vision_model(tmp_path: Path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [
+            {"id": "m/text:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+        ]})
+
+    client = OpenRouterClient(load_config(tmp_path), "sk-or-test", tmp_path / "state", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(NoFreeModelError):
+        client.chat([{"role": "user", "content": "see"}], vision=True)
+
+
+@pytest.mark.parametrize("failure_kind", ["500", "403", "404", "timeout", "empty"])
+def test_router_cools_down_and_rotates_on_errors_and_empty_content(tmp_path: Path, failure_kind: str):
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [
+                {"id": "m/bad:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+                {"id": "m/good:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+            ]})
+        model = json.loads(req.content)["model"]
+        if model == "m/bad:free":
+            if failure_kind == "timeout":
+                raise httpx.ReadTimeout("timed out", request=req)
+            if failure_kind == "empty":
+                return httpx.Response(200, json={"choices": [{"message": {"content": "   "}}]})
+            return httpx.Response(int(failure_kind), json={"error": {"message": failure_kind}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    client = OpenRouterClient(load_config(tmp_path), "sk-or-test", tmp_path / "state", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    content, model_id = client.chat([{"role": "user", "content": "hi"}])
+    assert content == "ok"
+    assert model_id == "m/good:free"
+
+
+def test_router_caches_catalog_for_ttl_and_supports_force_refresh(tmp_path: Path):
+    model_fetches = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal model_fetches
+        if req.url.path.endswith("/models"):
+            model_fetches += 1
+            return httpx.Response(200, json={"data": [
+                {"id": "m/one:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+            ]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    state_dir = tmp_path / "state"
+    cfg = load_config(tmp_path)
+    transport = httpx.MockTransport(handler)
+    client1 = OpenRouterClient(cfg, "sk-or-test", state_dir, http_client=httpx.Client(transport=transport))
+    client1.refresh_catalog()
+    assert model_fetches == 1
+    assert (state_dir / "models_cache.json").is_file()
+
+    # Second client uses disk cache without hitting /models
+    client2 = OpenRouterClient(cfg, "sk-or-test", state_dir, http_client=httpx.Client(transport=transport))
+    client2.refresh_catalog()
+    assert model_fetches == 1
+
+    client2.refresh_catalog(force=True)
+    assert model_fetches == 2
+
+
+def test_router_enforces_budget_and_never_logs_api_key_or_auth_header(tmp_path: Path):
+    secret = "sk-or-very-secret-key-123456"
+    seen_auth: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization", ""))
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [
+                {"id": "m/one:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+            ]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    (tmp_path / "config.json").write_text('{"daily_request_limit": 1}', encoding="utf-8")
+    cfg = load_config(tmp_path)
+    shield = PrivacyShield(cfg, api_key=secret)
+    log_path = tmp_path / "logs" / "audit.jsonl"
+    audit = AuditLogger(log_path, shield)
+
+    client = OpenRouterClient(
+        cfg,
+        secret,
+        tmp_path / "state",
+        audit=audit,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    content, model_id = client.chat([{"role": "user", "content": "hi"}])
+    assert content == "ok"
+    assert model_id == "m/one:free"
+    assert seen_auth == [f"Bearer {secret}", f"Bearer {secret}"]
+
+    with pytest.raises(BudgetExceededError):
+        client.chat([{"role": "user", "content": "second"}])
+
+    # Override bypasses daily limit
+    content2, _ = client.chat([{"role": "user", "content": "override"}], override_budget=True)
+    assert content2 == "ok"
+
+    log_text = log_path.read_text(encoding="utf-8")
+    assert secret not in log_text
+    assert "Authorization" not in log_text
+    assert "Bearer" not in log_text
+    events = audit.recent(10)
+    assert any(e.get("model") == "m/one:free" and e.get("status") == 200 for e in events)
+
+
+def test_router_reuses_passed_http_client_without_closing_and_closes_owned_client(tmp_path: Path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": []})
+
+    shared = httpx.Client(transport=httpx.MockTransport(handler))
+    cfg = load_config(tmp_path)
+
+    client = OpenRouterClient(cfg, "sk-or-test", tmp_path / "state", http_client=shared)
+    client.refresh_catalog()
+    client.close()
+    assert shared.is_closed is False
+    shared.close()
+
+    owned = OpenRouterClient(cfg, "sk-or-test", tmp_path / "state2")
+    assert owned._http_client.is_closed is False
+    owned.close()
+    assert owned._http_client.is_closed is True
