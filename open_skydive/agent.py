@@ -195,6 +195,16 @@ class AgentController:
         self._set_state(HudState.IDLE)
         self._emit({"type": "done", "message": reason, "aborted": True})
 
+    def _maybe_restore_focus(self, target_hwnd: int) -> None:
+        if target_hwnd <= 0:
+            return
+        try:
+            current = self.driver.active_window_info()
+            if "open skydive" in (current.title or "").lower():
+                self.driver.focus_hwnd(target_hwnd)
+        except Exception:
+            pass
+
     def run_goal(self, goal: str, override_budget: bool = False) -> None:
         """Start goal execution on a daemon worker thread."""
         with self._lock:
@@ -260,12 +270,14 @@ class AgentController:
 
                 is_elevated = window.is_elevated or self.driver.is_elevated(window.hwnd)
                 if is_elevated and window.hwnd != approved_elevated_hwnd:
+                    target_hwnd = window.hwnd
                     resumed = self._wait_for_elevated(window.title, window.process_name)
                     if not resumed:
                         abort_reason = self._check_abort() or "Cancelled on elevated window"
                         self._emit_abort(abort_reason)
                         return
-                    approved_elevated_hwnd = window.hwnd
+                    approved_elevated_hwnd = target_hwnd
+                    self._maybe_restore_focus(target_hwnd)
                     # Re-check active window after user resumes in case focus shifted.
                     window = self.driver.active_window_info()
                     block_reason = self.shield.is_window_blocked(window)
@@ -378,6 +390,7 @@ class AgentController:
                     return
 
                 if decision.requires_confirm:
+                    target_hwnd = obs.window.hwnd
                     approved = self._wait_for_confirmation(
                         decision.reasons,
                         plan.actions,
@@ -389,6 +402,7 @@ class AgentController:
                         abort_reason = self._check_abort() or "Cancelled by user"
                         self._emit_abort(abort_reason)
                         return
+                    self._maybe_restore_focus(target_hwnd)
                     # Re-check active window after confirmation in case focus shifted while waiting.
                     post_confirm_win = self.driver.active_window_info()
                     post_confirm_block = self.shield.is_window_blocked(post_confirm_win)
@@ -503,6 +517,11 @@ class AgentController:
 
             msg = f"Reached max calls per task ({self.config.max_calls_per_task})."
             self.audit.record({"event": "max_calls_reached", "calls": calls_used})
+            self._set_state(HudState.ERROR)
+            self._emit({"type": "error", "message": msg})
+        except Exception as exc:
+            msg = self.shield.redact_text(str(exc))
+            self.audit.record({"event": "driver_error", "error": msg})
             self._set_state(HudState.ERROR)
             self._emit({"type": "error", "message": msg})
         finally:

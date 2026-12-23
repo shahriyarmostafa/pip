@@ -23,6 +23,11 @@ _KEY_ALIASES: dict[str, str] = {
     "control": "ctrl",
     "lctrl": "ctrl",
     "rctrl": "ctrl",
+    "menu": "alt",
+    "lalt": "alt",
+    "ralt": "alt",
+    "lshift": "shift",
+    "rshift": "shift",
     "windows": "win",
     "super": "win",
     "meta": "win",
@@ -91,7 +96,7 @@ def evaluate_batch(
     for action in actions:
         if action.type == "hotkey":
             combo = _normalize_hotkey(action.keys)
-            if combo in _DANGEROUS_HOTKEYS:
+            if any(d.issubset(combo) for d in _DANGEROUS_HOTKEYS):
                 reasons.append(f"Dangerous hotkey requires confirmation: {'+'.join(sorted(combo))}")
 
         elif action.type == "open_app":

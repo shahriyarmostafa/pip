@@ -40,13 +40,18 @@ def _is_zero_decimal(value: Any) -> bool:
 
 
 def is_zero_priced(model: dict[str, Any]) -> bool:
-    """Return True only when both prompt and completion prices parse strictly to zero."""
+    """Return True only when prompt, completion, and any present request/image prices parse strictly to zero."""
     if not isinstance(model, dict):
         return False
     pricing = model.get("pricing")
     if not isinstance(pricing, dict):
         return False
-    return _is_zero_decimal(pricing.get("prompt")) and _is_zero_decimal(pricing.get("completion"))
+    if not (_is_zero_decimal(pricing.get("prompt")) and _is_zero_decimal(pricing.get("completion"))):
+        return False
+    for opt_key in ("request", "image"):
+        if opt_key in pricing and pricing[opt_key] is not None and not _is_zero_decimal(pricing[opt_key]):
+            return False
+    return True
 
 
 def _order_pool(candidates: list[str], priority: list[str]) -> list[str]:
@@ -226,9 +231,15 @@ class OpenRouterClient:
             return None
         fetched_at = cached.get("fetched_at")
         raw_models = cached.get("data")
-        if not isinstance(fetched_at, (int, float)) or not isinstance(raw_models, list):
+        if (
+            isinstance(fetched_at, bool)
+            or not isinstance(fetched_at, (int, float))
+            or not isinstance(raw_models, list)
+        ):
             return None
-        if (time.time() - float(fetched_at)) >= self._config.catalog_cache_ttl_seconds:
+        now = time.time()
+        fetched_ts = float(fetched_at)
+        if fetched_ts > now or (now - fetched_ts) >= self._config.catalog_cache_ttl_seconds:
             return None
         return raw_models
 
@@ -242,11 +253,12 @@ class OpenRouterClient:
             raw_models = payload.get("data") if isinstance(payload, dict) else []
             if not isinstance(raw_models, list):
                 raw_models = []
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self._cache_path.write_text(
-                json.dumps({"fetched_at": time.time(), "data": raw_models}),
-                encoding="utf-8",
-            )
+            if raw_models:
+                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+                self._cache_path.write_text(
+                    json.dumps({"fetched_at": time.time(), "data": raw_models}),
+                    encoding="utf-8",
+                )
         return partition_free_models(
             raw_models,
             self._config.text_model_priority,
@@ -288,6 +300,7 @@ class OpenRouterClient:
         messages: list[dict[str, Any]],
         vision: bool = False,
         override_budget: bool = False,
+        max_attempts: int = 4,
     ) -> tuple[str, str]:
         """Send a chat completion request to an eligible :free model with cooldown rotation."""
         text_pool, vision_pool = self.refresh_catalog()
@@ -303,7 +316,7 @@ class OpenRouterClient:
             raise NoFreeModelError("All zero-priced models are currently on cooldown")
 
         url = self._endpoint("/chat/completions")
-        for model_id in eligible:
+        for model_id in eligible[:max_attempts]:
             self.budget.consume(override=override_budget)
             body = json.dumps({"model": model_id, "messages": messages}).encode("utf-8")
             req_bytes = len(body)

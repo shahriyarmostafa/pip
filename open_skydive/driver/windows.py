@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import time
 from collections.abc import Callable
+from ctypes import wintypes
 
 from open_skydive.driver import win32_capture, win32_input, win32_uia
 from open_skydive.driver.base import PlatformDriver
@@ -165,3 +166,12 @@ class WindowsDriver(PlatformDriver):
 
     def is_corner_failsafe(self) -> bool:
         return win32_input.is_corner_failsafe()
+
+    def focus_hwnd(self, hwnd: int) -> bool:
+        if not hwnd or hwnd <= 0:
+            return False
+        try:
+            user32 = win32_uia._user32()
+            return bool(user32.SetForegroundWindow(wintypes.HWND(hwnd)))
+        except Exception:
+            return False

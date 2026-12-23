@@ -28,6 +28,10 @@ def test_is_zero_priced_strict_decimal():
     assert is_zero_priced({"id": "h:free", "pricing": {"prompt": "Infinity", "completion": "0"}}) is False
     assert is_zero_priced({"id": "i:free", "pricing": {"prompt": False, "completion": 0}}) is False
     assert is_zero_priced({"id": "j:free"}) is False
+    assert is_zero_priced({"id": "k:free", "pricing": {"prompt": "0", "completion": "0", "request": "0.001"}}) is False
+    assert is_zero_priced({"id": "l:free", "pricing": {"prompt": "0", "completion": "0", "image": "0.002"}}) is False
+    assert is_zero_priced({"id": "m:free", "pricing": {"prompt": "0", "completion": "0", "request": "0", "image": "0"}}) is True
+    assert is_zero_priced({"id": "n:free", "pricing": {"prompt": "0", "completion": "0", "request": None, "image": None}}) is True
 
 
 def test_partition_free_models_honors_priority_and_modality():
@@ -225,3 +229,73 @@ def test_router_reuses_passed_http_client_without_closing_and_closes_owned_clien
     assert owned._http_client.is_closed is False
     owned.close()
     assert owned._http_client.is_closed is True
+
+
+def test_router_does_not_cache_empty_catalog_and_rejects_future_or_bool_fetched_at(tmp_path: Path):
+    import time
+
+    fetches = 0
+    return_empty = True
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal fetches
+        fetches += 1
+        if return_empty:
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json={"data": [
+            {"id": "m/one:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+        ]})
+
+    state_dir = tmp_path / "state"
+    cfg = load_config(tmp_path)
+    transport = httpx.MockTransport(handler)
+    client = OpenRouterClient(cfg, "sk-or-test", state_dir, http_client=httpx.Client(transport=transport))
+    cache_path = state_dir / "models_cache.json"
+
+    text_pool, vision_pool = client.refresh_catalog()
+    assert text_pool == [] and vision_pool == []
+    assert not cache_path.exists()
+    assert fetches == 1
+
+    # Future fetched_at forces refresh
+    return_empty = False
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps({"fetched_at": time.time() + 3600, "data": [{"id": "stale:free", "pricing": {"prompt": "0", "completion": "0"}}]}),
+        encoding="utf-8",
+    )
+    text_pool, _ = client.refresh_catalog()
+    assert text_pool == ["m/one:free"]
+    assert fetches == 2
+
+    # Bool fetched_at forces refresh
+    cache_path.write_text(
+        json.dumps({"fetched_at": True, "data": [{"id": "stale:free", "pricing": {"prompt": "0", "completion": "0"}}]}),
+        encoding="utf-8",
+    )
+    text_pool, _ = client.refresh_catalog()
+    assert text_pool == ["m/one:free"]
+    assert fetches == 3
+
+
+def test_router_caps_rotation_attempts_per_chat_call(tmp_path: Path):
+    models = [
+        {"id": f"m/{i}:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}}
+        for i in range(6)
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": models})
+        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+    cfg = load_config(tmp_path)
+    client = OpenRouterClient(
+        cfg,
+        "sk-or-test",
+        tmp_path / "state",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(NoFreeModelError):
+        client.chat([{"role": "user", "content": "hi"}], vision=False)
+    assert client.budget.count == 4

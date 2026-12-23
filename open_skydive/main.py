@@ -162,6 +162,9 @@ def main(base_dir: Path | None = None) -> None:
         webview.start(debug=False)
     finally:
         app.agent.stop()
+        worker = app.agent._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=1.5)
         app.tts.close()
         app.router.close()
         app.audit.close()

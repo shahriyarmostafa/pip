@@ -361,3 +361,104 @@ def test_agent_clears_running_even_if_disarm_raises(tmp_path):
     agent.run_goal_sync("test disarm")
     assert agent._running.is_set() is False
     assert drv.disarm_calls == 1
+
+
+def test_agent_handles_uncaught_driver_execute_exception(tmp_path):
+    class RaisingExecDriver(FakeDriver):
+        def execute(self, action, elements):
+            raise FileNotFoundError("no app")
+
+    events = []
+    drv = RaisingExecDriver()
+    router = FakeRouter([
+        '{"thought":"open","actions":[{"type":"open_app","app":"missing.exe"}],"done":true}'
+    ])
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("open missing")
+    assert agent._running.is_set() is False
+    assert drv.armed is False
+    assert any(e.get("state") == HudState.ERROR.value for e in events if e["type"] == "state")
+    assert any(e["type"] == "error" and "no app" in e["message"] for e in events)
+    recent = agent.audit.recent(10)
+    assert any(r.get("event") == "driver_error" and "no app" in r.get("error", "") for r in recent)
+
+
+def test_agent_restores_focus_only_when_foreground_is_hud_on_allow(tmp_path):
+    class FocusTrackingDriver(FakeDriver):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.focused_hwnds = []
+
+        def focus_hwnd(self, hwnd: int) -> bool:
+            self.focused_hwnds.append(hwnd)
+            self._window = WindowInfo(hwnd, "draft.txt - Notepad", "notepad.exe", Rect(0, 0, 800, 600))
+            return True
+
+    # Case 1: User clicked Allow on Open Skydive HUD -> focus_hwnd called
+    events1 = []
+    target_win = WindowInfo(42, "draft.txt - Notepad", "notepad.exe", Rect(0, 0, 800, 600))
+    hud_win = WindowInfo(99, "Open Skydive", "python.exe", Rect(0, 0, 400, 200))
+    drv1 = FocusTrackingDriver(window=target_win)
+    router1 = FakeRouter(['{"thought":"run","actions":[{"type":"open_app","app":"powershell.exe"}],"done":true}'])
+    agent1 = _make_agent(tmp_path / "case1", drv1, router1, events1)
+    t1 = threading.Thread(target=agent1.run_goal_sync, args=("open ps",))
+    t1.start()
+    for _ in range(100):
+        if any(e["type"] == "confirm" for e in events1):
+            break
+        threading.Event().wait(0.01)
+    drv1._window = hud_win
+    agent1.approve_confirmation()
+    t1.join(timeout=2)
+    assert drv1.focused_hwnds == [42]
+    assert drv1.executed == ["open_app"]
+
+    # Case 2: User deliberately switched to Bitwarden -> focus_hwnd NOT called
+    events2 = []
+    bitwarden_win = WindowInfo(77, "Bitwarden", "bitwarden.exe", Rect(0, 0, 500, 500))
+    drv2 = FocusTrackingDriver(window=target_win)
+    router2 = FakeRouter(['{"thought":"run","actions":[{"type":"open_app","app":"powershell.exe"}],"done":true}'])
+    agent2 = _make_agent(tmp_path / "case2", drv2, router2, events2)
+    t2 = threading.Thread(target=agent2.run_goal_sync, args=("open ps",))
+    t2.start()
+    for _ in range(100):
+        if any(e["type"] == "confirm" for e in events2):
+            break
+        threading.Event().wait(0.01)
+    drv2._window = bitwarden_win
+    agent2.approve_confirmation()
+    t2.join(timeout=2)
+    assert drv2.focused_hwnds == []
+    assert drv2.executed == []
+    assert any(e["type"] == "blocked" for e in events2)
+
+
+def test_agent_restores_focus_only_when_foreground_is_hud_on_resume_elevated(tmp_path):
+    class FocusTrackingDriver(FakeDriver):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.focused_hwnds = []
+
+        def focus_hwnd(self, hwnd: int) -> bool:
+            self.focused_hwnds.append(hwnd)
+            self._window = WindowInfo(hwnd, "Admin Cmd", "cmd.exe", Rect(0, 0, 800, 600), is_elevated=True)
+            return True
+
+    events = []
+    elevated_win = WindowInfo(55, "Admin Cmd", "cmd.exe", Rect(0, 0, 800, 600), is_elevated=True)
+    hud_win = WindowInfo(99, "Open Skydive", "python.exe", Rect(0, 0, 400, 200))
+    drv = FocusTrackingDriver(window=elevated_win)
+    router = FakeRouter(['{"thought":"done","actions":[{"type":"done","message":"ok"}],"done":true}'])
+    agent = _make_agent(tmp_path, drv, router, events)
+    t = threading.Thread(target=agent.run_goal_sync, args=("elevated task",))
+    t.start()
+    for _ in range(100):
+        if any(e["type"] == "elevated" for e in events):
+            break
+        threading.Event().wait(0.01)
+    drv._window = hud_win
+    agent.resume_elevated()
+    t.join(timeout=2)
+    assert drv.focused_hwnds == [55]
+    assert drv.observe_calls == 1
+    assert any(e["type"] == "done" for e in events)

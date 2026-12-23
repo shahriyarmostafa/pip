@@ -70,3 +70,20 @@ def test_shell_script_extensions_and_env_var_shells_require_confirm():
         assert res.requires_confirm is True, f"Expected confirm for {app}"
         assert res.reasons
 
+
+def test_hotkey_aliases_and_supersets_require_confirm():
+    for keys in (
+        ["lalt", "f4"],
+        ["menu", "f4"],
+        ["lshift", "delete"],
+        ["win", "r", "enter"],
+    ):
+        res = evaluate_batch(
+            [Action(type="hotkey", keys=keys)],
+            [],
+            model_requires_confirm=False,
+            confirm_gate_enabled=False,
+        )
+        assert res.requires_confirm is True, f"Expected confirm for {keys}"
+        assert res.reasons
+

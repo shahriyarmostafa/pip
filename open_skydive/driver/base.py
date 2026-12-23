@@ -48,3 +48,7 @@ class PlatformDriver(ABC):
     @abstractmethod
     def is_corner_failsafe(self) -> bool:
         """Return True when the pointer is parked in the primary top-left failsafe corner."""
+
+    def focus_hwnd(self, hwnd: int) -> bool:
+        """Optionally restore foreground focus to hwnd; default is a safe no-op."""
+        return False
