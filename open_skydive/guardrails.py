@@ -1,0 +1,106 @@
+"""Deterministic local action guardrails evaluated before execution."""
+
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import Path
+
+from open_skydive.models import Action, GuardrailDecision, UIElement
+
+_SHELL_EXECUTABLES = frozenset({"cmd", "powershell", "pwsh", "wt", "bash", "wsl", "regedit"})
+
+_DANGEROUS_HOTKEYS: tuple[frozenset[str], ...] = (
+    frozenset({"win", "r"}),
+    frozenset({"ctrl", "alt", "delete"}),
+    frozenset({"alt", "f4"}),
+    frozenset({"shift", "delete"}),
+)
+
+_KEY_ALIASES: dict[str, str] = {
+    "control": "ctrl",
+    "lctrl": "ctrl",
+    "rctrl": "ctrl",
+    "windows": "win",
+    "super": "win",
+    "meta": "win",
+    "lwin": "win",
+    "rwin": "win",
+    "del": "delete",
+}
+
+_RISKY_LABEL_RE = re.compile(
+    r"\b(delete|remove|send|submit|publish|post|pay|buy|purchase|checkout|transfer|format|uninstall)\b",
+    re.IGNORECASE,
+)
+
+_CLICK_ACTION_TYPES = frozenset({"click", "double_click", "right_click", "drag"})
+
+
+def _normalize_hotkey(keys: list[str] | None) -> frozenset[str]:
+    if not keys:
+        return frozenset()
+    normalized = set()
+    for key in keys:
+        token = key.strip().lower()
+        normalized.add(_KEY_ALIASES.get(token, token))
+    return frozenset(normalized)
+
+
+def _check_open_app(app: str | None) -> str | None:
+    raw = (app or "").strip()
+    if not raw:
+        return None
+    if any(token in raw for token in ("&", "|", ";", "`", "$(")):
+        return f"Shell metacharacters in app launch require confirmation: {raw}"
+    try:
+        parts = shlex.split(raw, posix=False)
+    except ValueError:
+        return f"Malformed app launch command requires confirmation: {raw}"
+    if not parts:
+        return None
+    exe_name = Path(parts[0].strip("\"'")).name.lower()
+    stem = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
+    if stem in _SHELL_EXECUTABLES:
+        return f"Shell or registry launch requires confirmation: {raw}"
+    if len(parts) > 1:
+        return f"Application launch with arguments requires confirmation: {raw}"
+    return None
+
+
+def evaluate_batch(
+    actions: list[Action],
+    elements: list[UIElement],
+    model_requires_confirm: bool,
+    confirm_gate_enabled: bool = True,
+) -> GuardrailDecision:
+    """Evaluate proposed actions against deterministic local safety policies."""
+    reasons: list[str] = []
+    elements_by_id = {el.id: el for el in elements}
+
+    if confirm_gate_enabled and model_requires_confirm:
+        reasons.append("Planner flagged batch as requiring confirmation")
+
+    for action in actions:
+        if action.type == "hotkey":
+            combo = _normalize_hotkey(action.keys)
+            if combo in _DANGEROUS_HOTKEYS:
+                reasons.append(f"Dangerous hotkey requires confirmation: {'+'.join(sorted(combo))}")
+
+        elif action.type == "open_app":
+            app_reason = _check_open_app(action.app)
+            if app_reason:
+                reasons.append(app_reason)
+
+        elif confirm_gate_enabled and action.type in _CLICK_ACTION_TYPES and action.target_id is not None:
+            target = elements_by_id.get(action.target_id)
+            if target is not None:
+                match = _RISKY_LABEL_RE.search(target.name)
+                if match:
+                    reasons.append(f"Risky target label '{target.name}' (matched '{match.group(1).lower()}')")
+
+    return GuardrailDecision(
+        requires_confirm=bool(reasons),
+        reasons=reasons,
+        hard_block=False,
+    )

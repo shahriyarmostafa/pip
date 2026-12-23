@@ -67,3 +67,55 @@ def test_shared_models_construction():
     assert obs.elements[0].is_password is False
     assert plan.actions[0].type in SUPPORTED_ACTION_TYPES
     assert decision.hard_block is False
+
+
+from open_skydive.privacy import AuditLogger, PrivacyShield
+
+
+def test_privacy_shield_blocks_sensitive_windows(tmp_path: Path):
+    shield = PrivacyShield(load_config(tmp_path))
+    assert shield.is_window_blocked(WindowInfo(1, "Bitwarden Vault", "chrome.exe", Rect(0, 0, 100, 100))) is not None
+    assert shield.is_window_blocked(WindowInfo(2, "New Tab - InPrivate", "msedge.exe", Rect(0, 0, 100, 100))) is not None
+    assert shield.is_window_blocked(WindowInfo(3, "Notes", "keepassxc.exe", Rect(0, 0, 100, 100))) is not None
+    assert shield.is_window_blocked(WindowInfo(4, "draft.txt - Notepad", "notepad.exe", Rect(0, 0, 100, 100))) is None
+
+
+def test_privacy_shield_drops_password_and_scrubs_secrets(tmp_path: Path):
+    secret_key = "sk-or-v1-deadbeef1234567890abcdef"
+    shield = PrivacyShield(load_config(tmp_path), api_key=secret_key)
+    raw = (
+        f"key={secret_key} gh=ghp_1234567890abcdefghijklmnop "
+        "openai=sk-abcdefghijklmnopqrstuvwxyz1234 "
+        "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcDEF123_- "
+        "card=4111-1111-1111-1111\nAPI_SECRET=supersecretvalue"
+    )
+    cleaned = shield.redact_text(raw)
+    for leaked in (secret_key, "ghp_1234567890", "sk-abcdefgh", "eyJhbGciOi", "4111-1111-1111-1111", "supersecretvalue"):
+        assert leaked not in cleaned
+    assert "[REDACTED]" in cleaned
+
+    els = [
+        UIElement(1, "Edit", "Password", Rect(0, 0, 10, 10), value="hunter2", is_password=True),
+        UIElement(2, "Edit", f"Token {secret_key}", Rect(0, 0, 10, 10), value="ghp_1234567890abcdefghijklmnop"),
+    ]
+    filtered = shield.filter_elements(els)
+    assert filtered[0].value == ""
+    assert secret_key not in filtered[1].name
+    assert "ghp_1234567890" not in filtered[1].value
+
+
+def test_audit_logger_redacts_and_wipes_on_exit(tmp_path: Path):
+    log_path = tmp_path / "logs" / "audit.jsonl"
+    shield = PrivacyShield(load_config(tmp_path), api_key="sk-or-secret999")
+    logger = AuditLogger(log_path, shield, wipe_on_exit=True)
+    logger.record({"mode": "text", "note": "used sk-or-secret999 and PASSWORD=abc", "nested": ["ghp_1234567890abcdef"]})
+    text = log_path.read_text(encoding="utf-8")
+    assert "sk-or-secret999" not in text
+    assert "abc" not in text
+    assert "ghp_1234567890abcdef" not in text
+    recent = logger.recent(5)
+    assert len(recent) == 1
+    assert recent[0]["mode"] == "text"
+    logger.close()
+    assert not log_path.exists()
+
