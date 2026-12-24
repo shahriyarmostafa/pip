@@ -465,7 +465,7 @@ class WindowsDriver(PlatformDriver):
                 if not title:
                     return True
                 low = title.lower()
-                if low in ("companion", "program manager") or "open skydive" in low:
+                if low in ("companion", "companion caption", "program manager") or "open skydive" in low:
                     return True
                 rect = wintypes.RECT()
                 user32.GetWindowRect(hwnd, ctypes.byref(rect))

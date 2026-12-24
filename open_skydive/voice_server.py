@@ -739,8 +739,24 @@ class AgentBridgeRuntime:
         return {"ok": True}
 
 
+_NOISE_PHRASES = frozenset({
+    "you", "thank you", "thanks", "thanks for watching", "bye", "mbc",
+    "blank audio", "silence", "hmm", "uh", "um",
+})
+
+
+def _is_noise_transcript(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw or raw.lower().startswith("[blank"):
+        return True
+    alnum = re.sub(r"[^a-z0-9\s]", "", raw.lower()).strip()
+    if len(alnum) < 2:
+        return True
+    return alnum in _NOISE_PHRASES
+
+
 class VoiceRuntime:
-    """Coordinates one active microphone recording with silence auto-stop + Whisper + TTS."""
+    """Coordinates push-to-talk and continuous hands-free microphone capture + Whisper + TTS."""
 
     def __init__(
         self,
@@ -763,6 +779,13 @@ class VoiceRuntime:
         self._text = ""
         self._error = ""
         self._session = 0
+        self._auto_enabled = False
+        self._auto_paused = False
+        self._auto_hearing = False
+        self._auto_transcribing = False
+        self._auto_seq = 0
+        self._auto_text = ""
+        self._auto_error = ""
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -913,6 +936,143 @@ class VoiceRuntime:
                     self.stt._level = 0.0
         return {"ok": True}
 
+    def auto_status(self) -> dict[str, Any]:
+        with self._lock:
+            enabled = self._auto_enabled
+            paused = self._auto_paused
+            hearing = self._auto_hearing
+            trans = self._auto_transcribing
+            seq = self._auto_seq
+            text = self._auto_text
+            err = self._auto_error
+        level = self.stt.current_level() if (enabled and not paused) else 0.0
+        return {
+            "enabled": enabled,
+            "paused": paused,
+            "hearing": hearing,
+            "transcribing": trans,
+            "seq": seq,
+            "text": text,
+            "level": round(float(level), 4),
+            "error": err,
+        }
+
+    def _begin_auto_stream(self) -> None:
+        def _on_speech_start() -> None:
+            with self._lock:
+                if self._auto_enabled and not self._auto_paused:
+                    self._auto_hearing = True
+
+        def _on_utterance(audio: Any, rec_rate: int) -> None:
+            with self._lock:
+                if not self._auto_enabled:
+                    return
+                self._auto_hearing = False
+                self._auto_transcribing = True
+            text = ""
+            err = ""
+            try:
+                text = self.stt.transcribe_audio(audio, rec_rate)
+            except Exception as exc:
+                err = str(exc) or "Transcription failed."
+            with self._lock:
+                self._auto_transcribing = False
+                if not self._auto_enabled:
+                    return
+                if err:
+                    self._auto_error = err
+                    should_resume = not self._auto_paused
+                elif _is_noise_transcript(text):
+                    should_resume = not self._auto_paused
+                else:
+                    self._auto_seq += 1
+                    self._auto_text = text.strip()
+                    self._auto_error = ""
+                    should_resume = False
+            if should_resume and hasattr(self.stt, "resume_auto_listen"):
+                try:
+                    self.stt.resume_auto_listen()
+                except Exception:
+                    pass
+
+        self.stt.start_auto_listen(
+            on_speech_start=_on_speech_start,
+            on_utterance=_on_utterance,
+            silence_seconds=0.90,
+            speech_threshold=0.012,
+        )
+
+    def start_auto(self) -> dict[str, Any]:
+        if not self.stt.available():
+            return {"ok": False, "error": "Voice dependencies not installed."}
+        with self._lock:
+            if self._auto_enabled and hasattr(self.stt, "is_auto_listening") and self.stt.is_auto_listening():
+                self._auto_paused = False
+                self._auto_error = ""
+                if hasattr(self.stt, "resume_auto_listen"):
+                    self.stt.resume_auto_listen()
+                return {"ok": True}
+        self.cancel()
+        with self._lock:
+            self._auto_enabled = True
+            self._auto_paused = False
+            self._auto_hearing = False
+            self._auto_transcribing = False
+            self._auto_error = ""
+        try:
+            self._begin_auto_stream()
+        except Exception as exc:
+            msg = str(exc) or "Could not open microphone for hands-free listening."
+            with self._lock:
+                self._auto_enabled = False
+                self._auto_error = msg
+            return {"ok": False, "error": msg}
+        return {"ok": True}
+
+    def stop_auto(self) -> dict[str, Any]:
+        with self._lock:
+            self._auto_enabled = False
+            self._auto_paused = False
+            self._auto_hearing = False
+            self._auto_transcribing = False
+        if hasattr(self.stt, "stop_auto_listen"):
+            try:
+                self.stt.stop_auto_listen()
+            except Exception:
+                pass
+        return {"ok": True}
+
+    def pause_auto(self) -> dict[str, Any]:
+        with self._lock:
+            self._auto_paused = True
+            self._auto_hearing = False
+        if hasattr(self.stt, "pause_auto_listen"):
+            try:
+                self.stt.pause_auto_listen()
+            except Exception:
+                pass
+        return {"ok": True}
+
+    def resume_auto(self) -> dict[str, Any]:
+        with self._lock:
+            enabled = self._auto_enabled
+            self._auto_paused = False
+            self._auto_hearing = False
+            self._auto_error = ""
+        if not enabled:
+            return {"ok": True}
+        if hasattr(self.stt, "is_auto_listening") and not self.stt.is_auto_listening():
+            try:
+                self._begin_auto_stream()
+            except Exception as exc:
+                msg = str(exc) or "Could not resume microphone."
+                with self._lock:
+                    self._auto_error = msg
+                return {"ok": False, "error": msg}
+        elif hasattr(self.stt, "resume_auto_listen"):
+            self.stt.resume_auto_listen()
+        return {"ok": True}
+
 
 def make_handler(
     runtime: VoiceRuntime,
@@ -960,6 +1120,8 @@ def make_handler(
                         "model": bridge.model_name,
                     },
                 )
+            elif self.path.startswith("/mic/auto/status"):
+                self._send_json(200, runtime.auto_status())
             elif self.path.startswith("/mic/status"):
                 self._send_json(200, runtime.status())
             elif self.path.startswith("/tts/status"):
@@ -999,7 +1161,17 @@ def make_handler(
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path.startswith("/mic/start"):
+            if self.path.startswith("/mic/auto/start"):
+                res = runtime.start_auto()
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif self.path.startswith("/mic/auto/stop"):
+                self._send_json(200, runtime.stop_auto())
+            elif self.path.startswith("/mic/auto/pause"):
+                self._send_json(200, runtime.pause_auto())
+            elif self.path.startswith("/mic/auto/resume"):
+                res = runtime.resume_auto()
+                self._send_json(200 if res.get("ok") else 500, res)
+            elif self.path.startswith("/mic/start"):
                 res = runtime.start()
                 self._send_json(200 if res.get("ok") else 500, res)
             elif self.path.startswith("/mic/stop"):
@@ -1063,6 +1235,7 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        runtime.stop_auto()
         runtime.cancel()
         runtime.tts.stop()
         server.server_close()

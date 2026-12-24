@@ -212,3 +212,55 @@ def test_try_instant_action_handles_clipped_open_and_hello_youtube() -> None:
     reply = try_instant_action("Hello, can you open YouTube?", drv)
     assert reply is not None and "youtube" in reply.lower()
     assert drv.execute.call_args[0][0].app == "https://www.youtube.com"
+
+
+def test_auto_hands_free_endpoints_and_noise_filter() -> None:
+    from open_skydive.voice_server import _is_noise_transcript
+
+    assert _is_noise_transcript("") is True
+    assert _is_noise_transcript("thank you") is True
+    assert _is_noise_transcript("[BLANK_AUDIO]") is True
+    assert _is_noise_transcript("open youtube") is False
+
+    stt = MagicMock()
+    stt.available.return_value = True
+    stt.current_level.return_value = 0.0
+    stt.is_auto_listening.return_value = False
+    stt.transcribe_audio.return_value = "open spotify"
+    callbacks: dict[str, object] = {}
+
+    def _fake_start(on_speech_start, on_utterance, **_kw):
+        callbacks["start"] = on_speech_start
+        callbacks["utt"] = on_utterance
+        stt.is_auto_listening.return_value = True
+
+    stt.start_auto_listen.side_effect = _fake_start
+    runtime = VoiceRuntime(stt=stt)
+    server = create_server(runtime, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urlopen(Request(f"{base}/mic/auto/start", method="POST")) as resp:
+            assert resp.status == 200
+        callbacks["start"]()  # type: ignore[operator]
+        with urlopen(f"{base}/mic/auto/status") as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+            assert st["enabled"] is True and st["hearing"] is True
+        callbacks["utt"]([], 16000)  # type: ignore[operator]
+        with urlopen(f"{base}/mic/auto/status") as resp:
+            st2 = json.loads(resp.read().decode("utf-8"))
+            assert st2["seq"] == 1 and st2["text"] == "open spotify"
+        with urlopen(Request(f"{base}/mic/auto/pause", method="POST")) as resp:
+            assert resp.status == 200
+        with urlopen(Request(f"{base}/mic/auto/resume", method="POST")) as resp:
+            assert resp.status == 200
+        with urlopen(Request(f"{base}/mic/auto/stop", method="POST")) as resp:
+            assert resp.status == 200
+        with urlopen(f"{base}/mic/auto/status") as resp:
+            st3 = json.loads(resp.read().decode("utf-8"))
+            assert st3["enabled"] is False
+    finally:
+        server.shutdown()
+        server.server_close()

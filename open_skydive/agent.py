@@ -202,7 +202,7 @@ class AgentController:
         try:
             current = self.driver.active_window_info()
             title_low = (current.title or "").lower()
-            if "open skydive" in title_low or title_low.strip() == "companion":
+            if "open skydive" in title_low or title_low.strip() in ("companion", "companion caption"):
                 self.driver.focus_hwnd(target_hwnd)
         except Exception:
             pass
@@ -266,7 +266,7 @@ class AgentController:
 
                 window = self.driver.active_window_info()
                 w_low = (window.title or "").strip().lower()
-                if (w_low == "companion" or "open skydive" in w_low) and hasattr(self.driver, "focus_last_desktop_window"):
+                if (w_low in ("companion", "companion caption") or "open skydive" in w_low) and hasattr(self.driver, "focus_last_desktop_window"):
                     if self.driver.focus_last_desktop_window():
                         time.sleep(0.08)
                         window = self.driver.active_window_info()

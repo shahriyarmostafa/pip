@@ -241,8 +241,8 @@ class OptionalVoiceSTT:
         self,
         on_speech_start: Callable[[], None],
         on_utterance: Callable[[Any, int], None],
-        silence_seconds: float = 1.6,
-        speech_threshold: float = 0.022,
+        silence_seconds: float = 0.90,
+        speech_threshold: float = 0.012,
     ) -> None:
         """Continuously monitor mic with pre-roll + silence auto-stop for hands-free commands."""
         self._require_available()
@@ -285,7 +285,7 @@ class OptionalVoiceSTT:
                 self._level = min(1.0, rms * 14.0)
 
             rate = max(1, rec_rate_box[0])
-            min_speech_frames = int(rate * 0.30)
+            min_speech_frames = int(rate * 0.35)
             max_silence_frames = int(rate * silence_seconds)
             max_utt_frames = int(rate * 14.0)
             preroll_max = max(3, int(round((rate * 0.30) / max(1, frames))))
@@ -306,7 +306,7 @@ class OptionalVoiceSTT:
 
             state["chunks"].append(chunk)
             state["speech_frames"] += frames
-            if rms < speech_threshold * 0.72:
+            if rms < speech_threshold * 0.58:
                 state["silence_frames"] += frames
             else:
                 state["silence_frames"] = 0
