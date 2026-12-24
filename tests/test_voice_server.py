@@ -368,3 +368,34 @@ def test_try_instant_action_scroll_unmute_reels_close_and_click() -> None:
         reply = try_instant_action("press Reels", real_drv)
         assert reply == "Done — clicked Reels."
         assert (mock_exec.call_args.args[0].x, mock_exec.call_args.args[0].y) == (60, 315)
+
+
+def test_conversational_questions_route_to_chat_and_tab_commands_never_close_window() -> None:
+    from unittest.mock import patch
+
+    from open_skydive.voice_server import _is_desktop_goal
+
+    assert _is_desktop_goal("What are you running on?") is False
+    assert _is_desktop_goal("Did you just close all the tabs? Why?") is False
+    assert _is_desktop_goal("Which model are you using?") is False
+    assert _is_desktop_goal("keep one Instagram tab and close the others") is True
+
+    drv = MagicMock()
+    with patch(
+        "open_skydive.voice_server._close_other_browser_tabs",
+        return_value="Done — kept Instagram tab and closed the other tabs.",
+    ) as mock_keep:
+        reply = try_instant_action("keep one Instagram tab and close the others", drv)
+        assert reply == "Done — kept Instagram tab and closed the other tabs."
+        mock_keep.assert_called_once_with("Instagram", drv)
+        drv.execute.assert_not_called()
+
+    drv.reset_mock()
+    assert try_instant_action("reopen closed tab", drv) == "Done — reopened the last closed tab."
+    assert drv.execute.call_args.args[0].keys == ["ctrl", "shift", "t"]
+
+    drv.reset_mock()
+    reply_guard = try_instant_action("close the rest of the tabs", drv)
+    assert reply_guard is not None
+    # Must never emit close_window for tab phrasing!
+    assert all(c.args[0].type != "close_window" for c in drv.execute.call_args_list)

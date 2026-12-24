@@ -169,8 +169,20 @@ _DESKTOP_GOAL_RE = re.compile(
 _GENERIC_MUSIC_WORDS = frozenset({"music", "some music", "song", "songs", "a song", "something", "my music"})
 
 
+_CONVERSATIONAL_Q_RE = re.compile(
+    r"^(?:what|why|who|when|where|how|which|are\s+you|were\s+you|did\s+you|do\s+you|"
+    r"have\s+you|is\s+it|is\s+this|tell\s+me|explain)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_desktop_goal(goal: str) -> bool:
-    return bool(_DESKTOP_GOAL_RE.search((goal or "").strip()))
+    clean = _strip_conversational_filler(goal or "")
+    if not clean:
+        return False
+    if _CONVERSATIONAL_Q_RE.match(clean):
+        return False
+    return bool(_DESKTOP_GOAL_RE.search(clean))
 
 
 def _focus_target_desktop(driver: Any) -> None:
@@ -369,6 +381,151 @@ def _resolve_pronoun_target(raw_target: str, last_target: list[str] | None) -> s
     return cleaned
 
 
+_KEEP_TAB_CLOSE_OTHERS_RE = re.compile(
+    r"^(?:keep(?:\s+only)?(?:\s+(?:one|the|this))?\s+(?P<keep1>.+?)\s+tabs?\s+(?:and|then)\s+close\s+(?:all\s+)?(?:the\s+)?(?:other(?:s|\s+tabs?)?|rest)|"
+    r"close\s+(?:all\s+)?(?:other\s+|the\s+other\s+)?tabs?\s+(?:except|but)\s+(?:for\s+)?(?:one\s+|the\s+)?(?P<keep2>.+?)(?:\s+tabs?)?|"
+    r"close\s+(?:all\s+)?(?:the\s+)?(?:other\s+tabs?|other\s+tab|others|rest(?:\s+of\s+the\s+tabs?)?))$",
+    re.IGNORECASE,
+)
+_SWITCH_TAB_RE = re.compile(
+    r"^(?:switch\s+to|go\s+to|open)\s+(?:the\s+)?(.+?)\s+tab$",
+    re.IGNORECASE,
+)
+_CLOSE_NAMED_TAB_RE = re.compile(
+    r"^close\s+(?:the\s+)?(.+?)\s+tab$",
+    re.IGNORECASE,
+)
+_TAB_WORD_RE = re.compile(r"\b(?:tabs?|others?|rest)\b", re.IGNORECASE)
+
+
+def _find_browser_window(driver: Any) -> WindowInfo | None:
+    top = _top_desktop_window(driver)
+    if _is_browser_window(top):
+        return top
+    if isinstance(driver, WindowsDriver) and sys.platform == "win32":
+        try:
+            for win in win32_uia.list_desktop_windows(limit=12):
+                if _is_browser_window(win):
+                    return win
+        except Exception:
+            return None
+    return None
+
+
+def _list_browser_tabs(hwnd: int) -> list[Any]:
+    try:
+        els = win32_uia.extract_interactive_elements(hwnd, max_nodes=60, max_seconds=0.25)
+    except Exception:
+        return []
+    return [
+        el
+        for el in els
+        if getattr(el, "role", "").lower() == "tabitem"
+        and el.rect.right > el.rect.left
+        and el.rect.left > -10000
+    ]
+
+
+def _match_browser_tab(tabs: list[Any], query: str) -> Any | None:
+    q_norm = _norm_label(query)
+    if not q_norm or not tabs:
+        return None
+    for tab in tabs:
+        if _norm_label(tab.name) == q_norm:
+            return tab
+    for tab in tabs:
+        if q_norm in _norm_label(tab.name):
+            return tab
+    best_ratio = 0.0
+    best_tab = None
+    for tab in tabs:
+        n_norm = _norm_label(tab.name)
+        if not n_norm:
+            continue
+        for tok in [n_norm, *n_norm.split()]:
+            ratio = difflib.SequenceMatcher(None, q_norm, tok).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_tab = tab
+    return best_tab if best_ratio >= 0.72 else None
+
+
+def _close_other_browser_tabs(keep_query: str | None, driver: Any) -> str:
+    browser = _find_browser_window(driver)
+    if browser is None or not browser.hwnd:
+        return "I couldn't find an open browser window, so I didn't close anything."
+    try:
+        was_minimized = browser.rect.left < -10000
+        win32_uia.focus_hwnd_reliable(browser.hwnd)
+        if was_minimized:
+            time.sleep(0.22)
+    except Exception:
+        pass
+    tabs = _list_browser_tabs(browser.hwnd)
+    if len(tabs) <= 1:
+        return "There is only one tab open — I left it untouched."
+    if keep_query:
+        target_tab = _match_browser_tab(tabs, keep_query)
+        if target_tab is None:
+            return f"I couldn't find an open {keep_query} tab, so I left your browser tabs untouched."
+    else:
+        target_tab = _match_browser_tab(tabs, (browser.title or "").split("-")[0].strip()) or tabs[0]
+
+    tx, ty = target_tab.rect.center
+    driver.execute(Action(type="right_click", x=tx, y=ty), [])
+    time.sleep(0.25)
+
+    menu_hit: tuple[str, Rect] | None = None
+    try:
+        els = win32_uia.extract_interactive_elements(browser.hwnd, max_nodes=60, max_seconds=0.18)
+        menu_hit = _match_uia_element(els, "Close other tabs")
+    except Exception:
+        menu_hit = None
+    if menu_hit is None:
+        try:
+            br = browser.rect
+            left = max(0, min(br.right - 220, tx - 40)) if br.right > br.left else max(0, tx - 40)
+            top = max(0, ty)
+            right = min(max(left + 420, br.right), left + 420) if br.right > br.left else left + 420
+            bottom = min(max(top + 520, br.bottom), top + 520) if br.bottom > br.top else top + 520
+            menu_hit = win32_ocr.find_text_in_window(Rect(left, top, right, bottom), "Close other tabs")
+        except Exception:
+            menu_hit = None
+
+    if menu_hit is not None:
+        mx, my = menu_hit[1].center
+        driver.execute(Action(type="click", x=mx, y=my), [])
+        label = keep_query or "this"
+        return f"Done — kept {label} tab and closed the other tabs."
+
+    driver.execute(Action(type="hotkey", keys=["escape"]), [])
+    return "Couldn't find 'Close other tabs' in the tab menu — left your browser untouched."
+
+
+def _focus_or_close_named_tab(query: str, *, close: bool, driver: Any) -> str:
+    browser = _find_browser_window(driver)
+    if browser is None or not browser.hwnd:
+        return "I couldn't find an open browser window, so I didn't touch anything."
+    try:
+        was_minimized = browser.rect.left < -10000
+        win32_uia.focus_hwnd_reliable(browser.hwnd)
+        if was_minimized:
+            time.sleep(0.22)
+    except Exception:
+        pass
+    tabs = _list_browser_tabs(browser.hwnd)
+    target = _match_browser_tab(tabs, query)
+    if target is None:
+        return f"I couldn't find an open {query} tab, so I left your browser open."
+    tx, ty = target.rect.center
+    driver.execute(Action(type="click", x=tx, y=ty), [])
+    if close:
+        time.sleep(0.08)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "w"]), [])
+        return f"Done — closed the {query} tab."
+    return f"Done — switched to the {query} tab."
+
+
 def _try_instant_clause(
     clause: str,
     driver: Any,
@@ -473,12 +630,40 @@ def _try_instant_clause(
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "w"]), [])
         return "Done — closed the tab."
+    if low_full in ("reopen tab", "reopen closed tab", "undo close tab", "restore closed tab"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "shift", "t"]), [])
+        return "Done — reopened the last closed tab."
+    if low_full in ("next tab", "switch tab"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "tab"]), [])
+        return "Done — switched to the next tab."
+    if low_full in ("previous tab", "prev tab"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "shift", "tab"]), [])
+        return "Done — switched to the previous tab."
+    m_keep_tabs = _KEEP_TAB_CLOSE_OTHERS_RE.match(text)
+    if m_keep_tabs:
+        keep_q = _strip_conversational_filler(m_keep_tabs.group("keep1") or m_keep_tabs.group("keep2") or "")
+        return _close_other_browser_tabs(keep_q or None, driver)
+    m_sw_tab = _SWITCH_TAB_RE.match(text)
+    if m_sw_tab:
+        tab_q = _strip_conversational_filler(m_sw_tab.group(1))
+        if tab_q:
+            return _focus_or_close_named_tab(tab_q, close=False, driver=driver)
+    m_cl_tab = _CLOSE_NAMED_TAB_RE.match(text)
+    if m_cl_tab:
+        tab_q = _strip_conversational_filler(m_cl_tab.group(1))
+        if tab_q:
+            return _focus_or_close_named_tab(tab_q, close=True, driver=driver)
     if low_full in ("close window", "close this", "close this window"):
         driver.execute(Action(type="close_window", window_title=None), [])
         return "Done — closed the active window."
     m_close = _CLOSE_RE.match(text)
     if m_close:
         raw_t = (m_close.group(1) or "").strip()
+        if _TAB_WORD_RE.search(raw_t):
+            return "Tell me which tab to keep or close — I won't close the whole browser window."
         if not re.search(r"\b(?:and|then)\b", raw_t, re.IGNORECASE):
             target = _resolve_pronoun_target(raw_t, last_target)
             if target:
@@ -649,7 +834,11 @@ def try_instant_action(goal: str, driver: Any, shield: Any = None) -> str | None
     # Compound safe window/app/media/click chain (e.g. "minimize Antigravity and then open Edge or maximize that").
     # Never intercept "open notepad and type hi" (kept for AgentController).
     chain_raw = _strip_conversational_filler(raw)
-    if _IG_REELS_COMPOUND_RE.match(chain_raw) or _YT_SHORTS_COMPOUND_RE.match(chain_raw):
+    if (
+        _IG_REELS_COMPOUND_RE.match(chain_raw)
+        or _YT_SHORTS_COMPOUND_RE.match(chain_raw)
+        or _KEEP_TAB_CLOSE_OTHERS_RE.match(chain_raw)
+    ):
         return _try_instant_clause(chain_raw, driver, shield=shield)
     if _CHAIN_SPLIT_RE.search(chain_raw) and not _SPOTIFY_PLAY_RE.match(chain_raw) and not _YT_OPEN_AND_RE.match(chain_raw):
         parts = [p.strip() for p in _CHAIN_SPLIT_RE.split(chain_raw) if p.strip()]
@@ -858,7 +1047,10 @@ class AgentBridgeRuntime:
             elif etype == "step":
                 raw_action = str(evt.get("action") or "").strip()
                 msg = str(evt.get("speak") or evt.get("message") or _ACTION_LABELS.get(raw_action, raw_action)).strip()
-                if msg.lower().startswith("retrying after invalid json"):
+                msg_low = msg.lower()
+                if msg_low.startswith(
+                    ("retrying after invalid json", "batch aborted after step", "target id ")
+                ):
                     return
                 if msg and (not self._steps or self._steps[-1] != msg):
                     self._steps.append(msg)
@@ -992,7 +1184,15 @@ class AgentBridgeRuntime:
         payload = {
             "model": model,
             "messages": [
-                {"role": "system", "content": "Be a concise, warm, direct desktop companion. Answer briefly in plain text."},
+                {
+                    "role": "system",
+                    "content": (
+                        f"You are Companion, a concise, warm Windows desktop assistant running locally on {model} "
+                        "via Ollama (127.0.0.1:11434) with faster-whisper voice recognition and Windows WinRT OCR. "
+                        f"If asked what model or AI you run on, answer honestly that you run locally on {model} "
+                        "via Ollama on this PC. Answer briefly in plain text."
+                    ),
+                },
                 {"role": "user", "content": text},
             ],
             "stream": True,
@@ -1585,6 +1785,11 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
         threading.Thread(target=stt.prewarm, name="whisper-prewarm", daemon=True).start()
     win32_ocr.prewarm_ocr()
     prewarm_start_apps()
+    if cfg.auto_listen and stt.available():
+        try:
+            runtime.start_auto()
+        except Exception:
+            pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -37,7 +37,7 @@ _SYSTEM_PROMPT = (
     'Ex1: {"actions":[{"type":"click","target_id":1}],"done":true}\n'
     'Ex2: {"actions":[{"type":"type","target_id":2,"text":"hello"}],"done":true}\n'
     'Ex3: {"actions":[{"type":"open_app","app":"spotify"}],"done":true}\n'
-    'Rules: omit thought/speak; use observed target_id; add "requires_confirm":true only for delete/send/shell; ignore Companion overlay.'
+    'Rules: omit thought/speak; use observed target_id; NEVER use close_window for browser tabs (use ctrl+w for one tab); never invent target_id not in Elements; if unsure, use ask_user; add "requires_confirm":true only for delete/send/shell; ignore Companion overlay.'
 )
 
 

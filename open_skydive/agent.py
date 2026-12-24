@@ -21,6 +21,35 @@ from open_skydive.voice.tts import OfflineTTS
 _EXPECTED_CHANGE_ACTIONS = frozenset(
     {"open_app", "focus_window", "minimize_window", "maximize_window", "close_window", "wait"}
 )
+_PIXEL_CHANGE_OK_ACTIONS = frozenset({"hover", "scroll", "type", "hotkey"})
+
+
+def _is_hex64(val: str) -> bool:
+    if len(val) != 16:
+        return False
+    try:
+        int(val, 16)
+        return True
+    except ValueError:
+        return False
+
+
+def _hashes_diverged(h1: str, h2: str, min_bits: int = 22) -> bool:
+    """Return True when two hashes indicate a major screen change, ignoring minor motion/video."""
+    if not h1 or not h2 or h1 == h2:
+        return False
+    if _is_hex64(h1) and _is_hex64(h2):
+        return (int(h1, 16) ^ int(h2, 16)).bit_count() >= min_bits
+    return True
+
+
+def _is_overlay_win(win: Any) -> bool:
+    try:
+        from open_skydive.driver import win32_uia
+
+        return bool(win32_uia.is_overlay_window(win))
+    except Exception:
+        return False
 
 
 class AgentController:
@@ -526,6 +555,12 @@ class AgentController:
                         )
                         return
 
+                    if action.target_id is not None and not any(el.id == action.target_id for el in obs.elements):
+                        diverged = True
+                        last_feedback = f"Target id {action.target_id} not in current observation; re-observing."
+                        self._emit({"type": "step", "message": last_feedback, "model": model_id})
+                        break
+
                     self.driver.execute(action, obs.elements)
                     ran_action = True
                     executed_summary.append(action.type)
@@ -560,24 +595,46 @@ class AgentController:
                             baseline_hash = self.driver.region_hash(obs.window.rect)
                         else:
                             cur_win = self.driver.active_window_info()
-                            cur_hash = self.driver.region_hash(obs.window.rect)
-                            if cur_win.hwnd != pre_hwnd or (baseline_hash and cur_hash and cur_hash != baseline_hash):
-                                diverged = True
-                                last_feedback = (
-                                    f"Batch aborted after step {idx + 1} ({action.type}): "
-                                    "foreground window or screen content changed unexpectedly."
-                                )
-                                self.audit.record(
-                                    {
-                                        "event": "batch_aborted_divergence",
-                                        "step": idx + 1,
-                                        "action": action.type,
-                                        "hwnd_changed": cur_win.hwnd != pre_hwnd,
-                                        "hash_changed": bool(baseline_hash and cur_hash and cur_hash != baseline_hash),
-                                    }
-                                )
-                                self._emit({"type": "step", "message": last_feedback, "model": model_id})
-                                break
+                            hwnd_changed = cur_win.hwnd != pre_hwnd and not _is_overlay_win(cur_win)
+                            if action.type in _PIXEL_CHANGE_OK_ACTIONS:
+                                if hwnd_changed:
+                                    diverged = True
+                                    last_feedback = (
+                                        f"Batch aborted after step {idx + 1} ({action.type}): "
+                                        "foreground window changed."
+                                    )
+                                    self.audit.record(
+                                        {
+                                            "event": "batch_aborted_divergence",
+                                            "step": idx + 1,
+                                            "action": action.type,
+                                            "hwnd_changed": True,
+                                            "hash_changed": False,
+                                        }
+                                    )
+                                    self._emit({"type": "step", "message": last_feedback, "model": model_id})
+                                    break
+                                baseline_hash = self.driver.region_hash(obs.window.rect)
+                            else:
+                                cur_hash = self.driver.region_hash(obs.window.rect)
+                                hash_changed = _hashes_diverged(baseline_hash, cur_hash)
+                                if hwnd_changed or hash_changed:
+                                    diverged = True
+                                    last_feedback = (
+                                        f"Batch aborted after step {idx + 1} ({action.type}): "
+                                        "foreground window or screen content changed unexpectedly."
+                                    )
+                                    self.audit.record(
+                                        {
+                                            "event": "batch_aborted_divergence",
+                                            "step": idx + 1,
+                                            "action": action.type,
+                                            "hwnd_changed": hwnd_changed,
+                                            "hash_changed": hash_changed,
+                                        }
+                                    )
+                                    self._emit({"type": "step", "message": last_feedback, "model": model_id})
+                                    break
 
                 if not plan.actions:
                     msg = plan.speak or plan.thought or "Done"

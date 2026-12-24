@@ -87,3 +87,9 @@ def test_hotkey_aliases_and_supersets_require_confirm():
         assert res.requires_confirm is True, f"Expected confirm for {keys}"
         assert res.reasons
 
+
+def test_close_window_requires_confirm_when_gate_enabled():
+    res = evaluate_batch([Action(type="close_window", window_title="Edge")], [], model_requires_confirm=False)
+    assert res.requires_confirm is True
+    assert any("window" in r.lower() for r in res.reasons)
+

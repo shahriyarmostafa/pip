@@ -104,6 +104,11 @@ def evaluate_batch(
             if app_reason:
                 reasons.append(app_reason)
 
+        elif confirm_gate_enabled and action.type == "close_window":
+            reasons.append(
+                f"Closing entire window ({action.window_title or 'active window'}) requires confirmation"
+            )
+
         elif confirm_gate_enabled and action.type in _CLICK_ACTION_TYPES and action.target_id is not None:
             target = elements_by_id.get(action.target_id)
             if target is not None:

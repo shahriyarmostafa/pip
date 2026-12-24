@@ -553,3 +553,43 @@ def test_optional_stt_transcribe_passes_initial_prompt(monkeypatch):
     assert stt.transcribe_audio(audio, 16000) == "close Antigravity"
     assert "Antigravity" in captured.get("initial_prompt", "")
     assert captured.get("language") == "en"
+
+
+def test_hashes_diverged_tolerates_minor_video_or_cursor_motion():
+    from open_skydive.agent import _hashes_diverged
+
+    h_base = "0000000000000000"
+    h_8bits = "00000000000000ff"
+    h_28bits = "000000000fffffff"
+    assert _hashes_diverged(h_base, h_8bits) is False
+    assert _hashes_diverged(h_base, h_28bits) is True
+    assert _hashes_diverged("h1", "DIFFERENT") is True
+
+
+def test_agent_does_not_abort_on_hover_scroll_pixel_change_and_reobserves_missing_target(tmp_path):
+    events = []
+    drv = FakeDriver(hashes=["0000000000000000", "ffffffffffffffff", "ffffffffffffffff"])
+    router = FakeRouter(
+        [
+            '{"actions":[{"type":"hover","target_id":1},{"type":"scroll","direction":"down","amount":3}],"done":true}',
+            '{"actions":[{"type":"click","target_id":99}],"done":false}',
+            '{"actions":[{"type":"done","message":"Recovered"}],"done":true}',
+        ]
+    )
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("hover and scroll")
+    assert drv.executed == ["hover", "scroll"]
+
+    events2 = []
+    drv2 = FakeDriver()
+    router2 = FakeRouter(
+        [
+            '{"actions":[{"type":"click","target_id":99}],"done":false}',
+            '{"actions":[{"type":"done","message":"Recovered"}],"done":true}',
+        ]
+    )
+    agent2 = _make_agent(tmp_path / "c2", drv2, router2, events2)
+    agent2.run_goal_sync("click stale target")
+    assert drv2.executed == []
+    assert not any(e["type"] == "error" for e in events2)
+    assert any(e["type"] == "done" for e in events2)
