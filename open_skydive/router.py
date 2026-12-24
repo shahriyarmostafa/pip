@@ -441,8 +441,8 @@ class OpenRouterClient:
                 "stream": False,
                 "think": False,
                 "format": _OLLAMA_PLAN_SCHEMA,
-                "keep_alive": "3m",
-                "options": {"num_ctx": 3072, "num_predict": 180, "num_thread": 2, "temperature": 0.1},
+                "keep_alive": "15m",
+                "options": {"num_ctx": 2048, "num_predict": 140, "num_thread": 4, "temperature": 0.1},
             }
         ).encode("utf-8")
         req_bytes = len(body)

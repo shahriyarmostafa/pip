@@ -13,8 +13,14 @@ from typing import Any
 from urllib.parse import quote_plus
 
 from open_skydive.config import load_config
+from open_skydive.driver.windows import prewarm_start_apps, resolve_start_app
 from open_skydive.models import Action
 from open_skydive.voice.stt import OptionalVoiceSTT
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover
+    httpx = None  # type: ignore[assignment]
 
 try:
     import pyttsx3
@@ -134,10 +140,158 @@ def _strip_conversational_filler(text: str) -> str:
     return clean
 
 
+_SPOTIFY_PLAY_RE = re.compile(
+    r"^(?:open|launch|start)\s+spotify\s+and\s+play(?:\s+(.+))?$",
+    re.IGNORECASE,
+)
+_YT_OPEN_AND_RE = re.compile(
+    r"^(?:open|launch|go\s+to)\s+youtube\s+and\s+(?:search(?:\s+for)?|play)\s+(.+)$",
+    re.IGNORECASE,
+)
+_FOCUS_RE = re.compile(r"^(?:switch\s+to|focus(?:\s+on)?|bring\s+up)\s+(.+)$", re.IGNORECASE)
+_TYPE_RE = re.compile(r"^type\s+(.+)$", re.IGNORECASE)
+_DESKTOP_GOAL_RE = re.compile(
+    r"\b(?:click|tap|double\s+click|right\s+click|hover|drag|type|write\s+into|press|hotkey|shortcut|"
+    r"open|launch|start|close|quit|minimize|maximize|switch|focus|scroll|play|pause|resume|volume|"
+    r"mute|unmute|tab|window|screen|desktop|button|link|menu|search|go\s+to|navigate|visit|folder|"
+    r"file|app|browser|chrome|edge|youtube|spotify|whatsapp|discord|notepad|screenshot|copy|paste|"
+    r"save|undo|submit|select|next\s+song|next\s+track|previous\s+song|prev\s+track|skip\s+song|"
+    r"refresh|reload|go\s+back|louder|quieter)\b",
+    re.IGNORECASE,
+)
+_GENERIC_MUSIC_WORDS = frozenset({"music", "some music", "song", "songs", "a song", "something", "my music"})
+
+
+def _is_desktop_goal(goal: str) -> bool:
+    return bool(_DESKTOP_GOAL_RE.search((goal or "").strip()))
+
+
+def _focus_target_desktop(driver: Any) -> None:
+    if hasattr(driver, "focus_last_desktop_window"):
+        try:
+            driver.focus_last_desktop_window()
+        except Exception:
+            pass
+
+
 def _try_instant_clause(clause: str, driver: Any) -> str | None:
     text = _strip_conversational_filler(clause)
     if not text:
         return None
+    low_full = text.lower()
+
+    # Compound fast-path: Open Spotify and play music / song
+    m_sp = _SPOTIFY_PLAY_RE.match(text)
+    if m_sp:
+        raw_q = _strip_conversational_filler(m_sp.group(1) or "")
+        if raw_q and raw_q.lower() not in _GENERIC_MUSIC_WORDS:
+            _open_uri_safe(f"spotify:search:{quote_plus(raw_q)}", driver)
+            return f"Done — I opened Spotify and searched for “{raw_q}”. What would you like me to do next?"
+        driver.execute(Action(type="open_app", app="spotify"), [])
+        time.sleep(1.5)
+        driver.execute(Action(type="hotkey", keys=["media_play_pause"]), [])
+        return "Done — I opened Spotify and hit play. What would you like me to do next?"
+
+    # Compound fast-path: Open YouTube and search/play <query>
+    m_yt_open = _YT_OPEN_AND_RE.match(text)
+    if m_yt_open:
+        query = _strip_conversational_filler(m_yt_open.group(1))
+        if query:
+            _open_uri_safe(f"https://www.youtube.com/results?search_query={quote_plus(query)}", driver)
+            return f"Done — I opened YouTube search for “{query}”. What would you like me to do next?"
+
+    # Media & volume instant controls
+    if low_full in ("play music", "resume music", "pause", "pause music", "play pause", "resume"):
+        driver.execute(Action(type="hotkey", keys=["media_play_pause"]), [])
+        return "Done — toggled playback."
+    if low_full in ("next song", "next track", "skip song", "skip track"):
+        driver.execute(Action(type="hotkey", keys=["media_next"]), [])
+        return "Done — skipped to the next track."
+    if low_full in ("previous song", "previous track", "last song", "prev track"):
+        driver.execute(Action(type="hotkey", keys=["media_prev"]), [])
+        return "Done — went back to the previous track."
+    if low_full in ("mute", "unmute", "toggle mute"):
+        driver.execute(Action(type="hotkey", keys=["volume_mute"]), [])
+        return "Done — toggled mute."
+    if low_full in ("volume up", "turn volume up", "louder", "increase volume"):
+        for _ in range(4):
+            driver.execute(Action(type="hotkey", keys=["volume_up"]), [])
+        return "Done — turned the volume up."
+    if low_full in ("volume down", "turn volume down", "quieter", "lower volume", "decrease volume"):
+        for _ in range(4):
+            driver.execute(Action(type="hotkey", keys=["volume_down"]), [])
+        return "Done — turned the volume down."
+
+    # Desktop / browser / window instant controls
+    if low_full in ("show desktop", "go to desktop", "minimize all"):
+        driver.execute(Action(type="hotkey", keys=["win", "d"]), [])
+        return "Done — showing desktop."
+    if low_full in ("maximize", "maximize window"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["win", "up"]), [])
+        return "Done — maximized window."
+    if low_full in ("minimize", "minimize window"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["win", "down"]), [])
+        return "Done — minimized window."
+    if low_full in ("new tab", "open new tab"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "t"]), [])
+        return "Done — opened a new tab."
+    if low_full in ("close tab",):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "w"]), [])
+        return "Done — closed the tab."
+    if low_full in ("refresh", "reload", "refresh page", "reload page"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "r"]), [])
+        return "Done — refreshed."
+    if low_full in ("go back",):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["alt", "left"]), [])
+        return "Done — went back."
+    if low_full in ("scroll down",):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="scroll", direction="down", amount=5), [])
+        return "Done — scrolled down."
+    if low_full in ("scroll up",):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="scroll", direction="up", amount=5), [])
+        return "Done — scrolled up."
+    if low_full in ("take a screenshot", "screenshot"):
+        driver.execute(Action(type="hotkey", keys=["win", "shift", "s"]), [])
+        return "Done — screenshot snip opened."
+    if low_full == "copy":
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "c"]), [])
+        return "Done — copied."
+    if low_full == "paste":
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "v"]), [])
+        return "Done — pasted."
+    if low_full == "undo":
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "z"]), [])
+        return "Done — undone."
+    if low_full == "save":
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "s"]), [])
+        return "Done — saved."
+
+    m_focus = _FOCUS_RE.match(text)
+    if m_focus:
+        win_name = _strip_conversational_filler(m_focus.group(1))
+        if win_name:
+            driver.execute(Action(type="focus_window", window_title=win_name), [])
+            return f"Done — switched to {win_name}."
+
+    m_type = _TYPE_RE.match(text)
+    if m_type:
+        payload = m_type.group(1).strip()
+        if payload:
+            _focus_target_desktop(driver)
+            driver.execute(Action(type="type", text=payload), [])
+            return f"Done — typed “{payload}”."
 
     m_yt = _SEARCH_YT_RE.match(text)
     if m_yt and ("youtube" in text.lower() or text.lower().startswith("search youtube")):
@@ -170,6 +324,10 @@ def _try_instant_clause(clause: str, driver: Any) -> str | None:
             url = target if target.lower().startswith(("http://", "https://")) else f"https://{target}"
             _open_uri_safe(url, driver)
             return f"Done — I just opened {target}. What would you like me to do next?"
+        hit = resolve_start_app(target)
+        if hit is not None:
+            driver.execute(Action(type="open_app", app=target), [])
+            return f"Done — I just opened {hit[0]}. What would you like me to do next?"
 
     return None
 
@@ -262,6 +420,7 @@ class AgentBridgeRuntime:
         self._confirm: dict[str, Any] | None = None
         self._done = False
         self._error = ""
+        self._chat_cancel = threading.Event()
 
     def _ensure_app(self) -> Any:
         if self._app is None:
@@ -361,6 +520,30 @@ class AgentBridgeRuntime:
                 self._error = ""
             return {"ok": True, "run_id": rid, "instant_reply": instant}
 
+        if not _is_desktop_goal(clean) and httpx is not None:
+            provider = str(getattr(app.config, "llm_provider", "ollama") or "ollama").strip().lower()
+            if provider in ("ollama", "hybrid"):
+                self._chat_cancel.set()
+                cancel = threading.Event()
+                self._chat_cancel = cancel
+                with self._lock:
+                    self._run_id += 1
+                    rid = self._run_id
+                    self._running = True
+                    self._state = "streaming"
+                    self._steps = []
+                    self._reply = ""
+                    self._confirm = None
+                    self._done = False
+                    self._error = ""
+                threading.Thread(
+                    target=self._run_fast_chat,
+                    args=(rid, clean, cancel, app.config),
+                    name="voice-sidecar-fastchat",
+                    daemon=True,
+                ).start()
+                return {"ok": True, "run_id": rid, "instant_reply": None}
+
         with self._lock:
             self._run_id += 1
             rid = self._run_id
@@ -374,6 +557,52 @@ class AgentBridgeRuntime:
 
         app.agent.run_goal(clean)
         return {"ok": True, "run_id": rid, "instant_reply": None}
+
+    def _run_fast_chat(self, rid: int, text: str, cancel: threading.Event, cfg: Any) -> None:
+        base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
+        model = str(getattr(cfg, "ollama_model", "qwen2.5:1.5b") or "qwen2.5:1.5b").strip()
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "Be a concise, warm, direct desktop companion. Answer briefly in plain text."},
+                {"role": "user", "content": text},
+            ],
+            "stream": True,
+            "think": False,
+            "keep_alive": "15m",
+            "options": {"num_ctx": 2048, "num_predict": 220, "num_thread": 4, "temperature": 0.4},
+        }
+        try:
+            with httpx.stream("POST", f"{base}/api/chat", json=payload, timeout=httpx.Timeout(30.0, connect=2.0)) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if cancel.is_set():
+                        return
+                    if not line:
+                        continue
+                    chunk = json.loads(line)
+                    tok = ((chunk.get("message") or {}).get("content")) or ""
+                    if tok:
+                        with self._lock:
+                            if self._run_id != rid:
+                                return
+                            self._reply += str(tok)
+                    if chunk.get("done"):
+                        break
+            with self._lock:
+                if self._run_id == rid:
+                    self._running = False
+                    self._done = True
+                    self._state = "done"
+                    if not self._reply.strip():
+                        self._reply = "I'm here — how can I help?"
+        except Exception as exc:
+            with self._lock:
+                if self._run_id == rid and not cancel.is_set():
+                    self._running = False
+                    self._done = True
+                    self._state = "error"
+                    self._error = f"Local model error: {exc}"
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -390,6 +619,7 @@ class AgentBridgeRuntime:
 
     def stop(self) -> dict[str, Any]:
         app = self._ensure_app()
+        self._chat_cancel.set()
         app.agent.stop()
         with self._lock:
             self._running = False
@@ -430,7 +660,7 @@ class VoiceRuntime:
         self,
         stt: OptionalVoiceSTT,
         tts: _SpeechRunner | None = None,
-        silence_seconds: float = 1.6,
+        silence_seconds: float = 0.75,
         speech_threshold: float = 0.018,
         max_seconds: float = 15.0,
     ) -> None:
@@ -701,6 +931,10 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
     agent_bridge = AgentBridgeRuntime()
     server = create_server(runtime, host=host, port=port, agent_bridge=agent_bridge)
     print(f"Skydive sidecar listening on http://{host}:{port} (stt={stt.available()}, agent=True)", flush=True)
+    # Pre-warm Whisper and Windows StartApps cache asynchronously for zero cold-start lag.
+    if stt.available():
+        threading.Thread(target=stt.prewarm, name="whisper-prewarm", daemon=True).start()
+    prewarm_start_apps()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

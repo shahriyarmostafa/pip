@@ -252,3 +252,37 @@ def test_extract_interactive_elements_fails_closed_when_is_password_raises():
     assert elements[0].is_password is True
     assert elements[0].value == ""
     assert flaky.get_value_called is False
+
+
+def test_parse_hotkey_vks_supports_media_and_volume_keys():
+    assert parse_hotkey_vks(["media_play_pause"]) == [0xB3]
+    assert parse_hotkey_vks(["volume_up"]) == [0xAF]
+    assert parse_hotkey_vks(["volume_mute"]) == [0xAD]
+
+
+def test_resolve_start_app_exact_fuzzy_and_launch_spec(tmp_path):
+    from open_skydive.driver import windows
+
+    fake_exe = tmp_path / "MyTool.exe"
+    fake_exe.write_bytes(b"")
+    fake_catalog = {
+        "spotify": ("Spotify", "open.spotify.com-D55111A4_nwqr74yvdh6rj!App"),
+        "whatsapp": ("WhatsApp", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"),
+        "codeblocks": ("CodeBlocks", str(fake_exe)),
+    }
+    with patch("open_skydive.driver.windows._load_start_apps", return_value=fake_catalog):
+        assert windows.resolve_start_app("spotify") == ("Spotify", "open.spotify.com-D55111A4_nwqr74yvdh6rj!App")
+        assert windows.resolve_start_app("Spotfy") == ("Spotify", "open.spotify.com-D55111A4_nwqr74yvdh6rj!App")
+        assert windows._launch_spec_for_appid("open.spotify.com-D55111A4_nwqr74yvdh6rj!App") == (
+            None,
+            ["explorer.exe", r"shell:AppsFolder\open.spotify.com-D55111A4_nwqr74yvdh6rj!App"],
+        )
+        assert windows._launch_spec_for_appid(str(fake_exe)) == (None, [str(fake_exe)])
+
+        driver = WindowsDriver(init_dpi=False)
+        with patch("open_skydive.driver.windows.subprocess.Popen") as mock_popen:
+            driver.execute(Action(type="open_app", app="spotify"), [])
+        mock_popen.assert_called_once_with(
+            ["explorer.exe", r"shell:AppsFolder\open.spotify.com-D55111A4_nwqr74yvdh6rj!App"],
+            shell=False,
+        )

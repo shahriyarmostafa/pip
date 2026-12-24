@@ -50,6 +50,7 @@ class OptionalVoiceSTT:
         self._auto_paused: bool = False
         self._auto_active: bool = False
         self._model: Any = None
+        self._model_lock = threading.Lock()
 
     def current_level(self) -> float:
         """Return latest normalized microphone RMS level in [0.0, 1.0]."""
@@ -371,6 +372,19 @@ class OptionalVoiceSTT:
             stream.start()
             self._stream = stream
 
+    def prewarm(self) -> None:
+        """Eagerly load the Whisper model into memory on a background thread."""
+        if not self.available():
+            return
+        with self._model_lock:
+            if self._model is None:
+                faster_whisper = importlib.import_module("faster_whisper")
+                self._model = faster_whisper.WhisperModel(
+                    self._model_size,
+                    device="cpu",
+                    compute_type="int8",
+                )
+
     def transcribe_audio(self, audio: Any, rec_rate: int) -> str:
         """Apply gain, resample to 16kHz, lazily load Whisper, and transcribe mono float32 audio."""
         self._require_available()
@@ -383,18 +397,25 @@ class OptionalVoiceSTT:
         if arr.size < int(self._sample_rate * 0.1) or float(numpy.max(numpy.abs(arr))) < 1e-4:
             return ""
 
-        if self._model is None:
-            faster_whisper = importlib.import_module("faster_whisper")
-            self._model = faster_whisper.WhisperModel(
-                self._model_size,
-                device="cpu",
-                compute_type="int8",
-            )
+        with self._model_lock:
+            if self._model is None:
+                faster_whisper = importlib.import_module("faster_whisper")
+                self._model = faster_whisper.WhisperModel(
+                    self._model_size,
+                    device="cpu",
+                    compute_type="int8",
+                )
+            model = self._model
 
-        transcribe_kwargs: dict[str, Any] = {"vad_filter": False}
+        transcribe_kwargs: dict[str, Any] = {
+            "beam_size": 1,
+            "best_of": 1,
+            "condition_on_previous_text": False,
+            "vad_filter": False,
+        }
         if self._model_size.endswith(".en"):
             transcribe_kwargs["language"] = "en"
-        segments, _info = self._model.transcribe(arr, **transcribe_kwargs)
+        segments, _info = model.transcribe(arr, **transcribe_kwargs)
         return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
 
     def stop_and_transcribe(self) -> str:

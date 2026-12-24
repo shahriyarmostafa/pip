@@ -139,3 +139,41 @@ def test_agent_bridge_filters_internal_json_retry_steps() -> None:
     bridge._on_event({"type": "step", "message": "Retrying after invalid JSON: bad format"})
     bridge._on_event({"type": "step", "message": "Opening YouTube"})
     assert bridge.status()["steps"] == ["Opening YouTube"]
+
+
+def test_try_instant_action_spotify_compound_dynamic_startapp_and_media() -> None:
+    from unittest.mock import patch
+
+    drv = MagicMock()
+    with patch("open_skydive.voice_server.time.sleep"):
+        reply = try_instant_action("open Spotify and play some music", drv)
+    assert reply is not None and "spotify" in reply.lower()
+    assert drv.execute.call_count == 2
+    assert drv.execute.call_args_list[0][0][0].type == "open_app"
+    assert drv.execute.call_args_list[0][0][0].app == "spotify"
+    assert drv.execute.call_args_list[1][0][0].keys == ["media_play_pause"]
+
+    drv.reset_mock()
+    with patch("open_skydive.voice_server.resolve_start_app", return_value=("CodeBlocks", r"D:\cb.exe")):
+        reply_cb = try_instant_action("open CodeBlocks", drv)
+    assert reply_cb is not None and "codeblocks" in reply_cb.lower()
+    assert drv.execute.call_args[0][0].app == "CodeBlocks"
+
+    drv.reset_mock()
+    assert try_instant_action("pause music", drv) is not None
+    assert drv.execute.call_args[0][0].keys == ["media_play_pause"]
+    drv.reset_mock()
+    assert try_instant_action("volume up", drv) is not None
+    assert drv.execute.call_count == 4
+    drv.reset_mock()
+    assert try_instant_action("new tab", drv) is not None
+    assert drv.execute.call_args[0][0].keys == ["ctrl", "t"]
+
+
+def test_is_desktop_goal_classification() -> None:
+    from open_skydive.voice_server import _is_desktop_goal
+
+    assert _is_desktop_goal("click the submit button") is True
+    assert _is_desktop_goal("open Spotify and play music") is True
+    assert _is_desktop_goal("why aren't you answering me?") is False
+    assert _is_desktop_goal("explain gravity in one sentence") is False

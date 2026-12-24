@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import difflib
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from collections.abc import Callable
@@ -58,12 +61,12 @@ _SAFE_APP_ALIASES: dict[str, str] = {
     "vs code": "code.exe",
     "visual studio code": "code.exe",
     "code": "code.exe",
-    "spotify": "spotify.exe",
+    "spotify": "spotify",
     "discord": "discord.exe",
     "word": "winword.exe",
     "excel": "excel.exe",
     "powerpoint": "powerpnt.exe",
-    "whatsapp": "https://web.whatsapp.com",
+    "whatsapp": "whatsapp",
     "youtube": "https://www.youtube.com",
     "google": "https://www.google.com",
     "browser": "https://www.google.com",
@@ -112,58 +115,160 @@ def _find_app_path_registry(exe_name: str) -> str | None:
     return None
 
 
+_START_APPS_LOCK = threading.Lock()
+_START_APPS_CACHE: dict[str, tuple[str, str]] | None = None
+
+
+def _load_start_apps(force: bool = False) -> dict[str, tuple[str, str]]:
+    """Return cached mapping of lowercased Windows StartApps name -> (display_name, app_id)."""
+    global _START_APPS_CACHE
+    if sys.platform != "win32":
+        return {}
+    with _START_APPS_LOCK:
+        if _START_APPS_CACHE is not None and not force:
+            return _START_APPS_CACHE
+    catalog: dict[str, tuple[str, str]] = {}
+    try:
+        kwargs: dict[str, object] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 8,
+            "check": False,
+        }
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            kwargs["creationflags"] = create_no_window
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+            **kwargs,  # type: ignore[arg-type]
+        )
+        raw = (proc.stdout or "").strip()
+        if raw:
+            parsed = json.loads(raw)
+            items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("Name") or "").strip()
+                app_id = str(item.get("AppID") or "").strip()
+                if not name or not app_id:
+                    continue
+                key = name.lower()
+                # Prefer UWP/PWA AUMID or first seen entry cleanly.
+                if key not in catalog or ("!" in app_id and "!" not in catalog[key][1]):
+                    catalog[key] = (name, app_id)
+    except Exception:
+        pass
+    with _START_APPS_LOCK:
+        if catalog or _START_APPS_CACHE is None:
+            _START_APPS_CACHE = catalog
+        return _START_APPS_CACHE
+
+
+def prewarm_start_apps() -> None:
+    """Populate the Windows StartApps cache asynchronously on startup."""
+    if sys.platform != "win32":
+        return
+    threading.Thread(target=_load_start_apps, name="start-apps-prewarm", daemon=True).start()
+
+
+def resolve_start_app(query: str, *, allow_refresh: bool = False) -> tuple[str, str] | None:
+    """Find any installed Windows StartApps entry by exact, word/prefix, or fuzzy name."""
+    norm = re.sub(r"\.exe$", "", (query or "").strip(), flags=re.IGNORECASE).strip().lower()
+    if not norm:
+        return None
+    catalog = _load_start_apps(force=allow_refresh)
+    if not catalog:
+        return None
+    if norm in catalog:
+        return catalog[norm]
+    word_re = re.compile(rf"(?:^|\b){re.escape(norm)}(?:\b|$)")
+    prefix_hits = [k for k in catalog if k.startswith(norm)]
+    if prefix_hits:
+        best = min(prefix_hits, key=len)
+        return catalog[best]
+    word_hits = [k for k in catalog if word_re.search(k)]
+    if word_hits:
+        best = min(word_hits, key=len)
+        return catalog[best]
+    close = difflib.get_close_matches(norm, catalog.keys(), n=1, cutoff=0.78)
+    if close:
+        return catalog[close[0]]
+    return None
+
+
+def _launch_spec_for_appid(app_id: str) -> tuple[str | None, list[str] | None]:
+    cleaned = (app_id or "").strip()
+    if not cleaned:
+        return None, None
+    if Path(cleaned).is_file():
+        return None, [cleaned]
+    return None, ["explorer.exe", f"shell:AppsFolder\\{cleaned}"]
+
+
 def _resolve_windows_app(raw: str) -> tuple[str | None, list[str] | None]:
-    """Resolve friendly aliases, URIs, and Windows App Paths safely without shell=True."""
+    """Resolve friendly aliases, URIs, Windows StartApps, and App Paths safely without shell=True."""
     cleaned = raw.strip()
     low = cleaned.lower()
-    if low in _SAFE_APP_ALIASES:
-        cleaned = _SAFE_APP_ALIASES[low]
-        low = cleaned.lower()
 
-    if low.startswith(("https://", "http://", "ms-settings:", "ms-screenclip:")):
+    if low.startswith(("https://", "http://", "ms-settings:", "ms-screenclip:", "spotify:", "shell:")):
         return cleaned, None
 
     if " " not in cleaned and _BARE_DOMAIN_RE.match(cleaned) and not low.endswith(_LOCAL_EXT_SUFFIXES):
         return f"https://{cleaned}", None
 
+    alias_val = _SAFE_APP_ALIASES.get(low)
+    if alias_val and alias_val.lower().startswith(("https://", "http://", "ms-settings:", "ms-screenclip:")):
+        return alias_val, None
+
     parts = [_strip_outer_quotes(tok) for tok in shlex.split(cleaned, posix=False)]
     if not parts:
         raise ValueError("open_app action parsed to empty command")
 
-    exe = parts[0]
-    if len(parts) == 1 and exe.lower() in _SAFE_APP_ALIASES:
-        mapped = _SAFE_APP_ALIASES[exe.lower()]
+    if len(parts) == 1 and parts[0].lower() in _SAFE_APP_ALIASES:
+        mapped = _SAFE_APP_ALIASES[parts[0].lower()]
         if mapped.lower().startswith(("https://", "http://", "ms-settings:", "ms-screenclip:")):
             return mapped, None
-        exe = mapped
         parts[0] = mapped
 
-    if not Path(exe).is_file() and not shutil.which(exe):
-        cand_name = exe if exe.lower().endswith(".exe") else f"{exe}.exe"
-        reg_hit = _find_app_path_registry(cand_name)
-        if reg_hit:
-            parts[0] = reg_hit
-        else:
-            local_app = os.environ.get("LOCALAPPDATA", "")
-            for base in (
-                os.environ.get("ProgramFiles", ""),
-                os.environ.get("ProgramFiles(x86)", ""),
-                str(Path(local_app) / "Programs") if local_app else "",
-            ):
-                if not base:
-                    continue
-                for rel in (
-                    f"Google/Chrome/Application/{cand_name}",
-                    f"Microsoft/Edge/Application/{cand_name}",
-                    f"Microsoft VS Code/{cand_name}",
-                    f"Spotify/{cand_name}",
-                ):
-                    p = Path(base) / rel
-                    if p.is_file() and p.name.lower() == cand_name.lower():
-                        parts[0] = str(p)
-                        break
-                if Path(parts[0]).is_file():
-                    break
+    exe = parts[0]
+    if Path(exe).is_file() or shutil.which(exe):
+        return None, parts
+
+    if len(parts) == 1 or (" -" not in cleaned and '"' not in cleaned and "'" not in cleaned):
+        start_hit = resolve_start_app(cleaned)
+        if start_hit is not None:
+            return _launch_spec_for_appid(start_hit[1])
+
+    cand_name = exe if exe.lower().endswith(".exe") else f"{exe}.exe"
+    reg_hit = _find_app_path_registry(cand_name)
+    if reg_hit:
+        parts[0] = reg_hit
+        return None, parts
+
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    for base in (
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramFiles(x86)", ""),
+        str(Path(local_app) / "Programs") if local_app else "",
+    ):
+        if not base:
+            continue
+        for rel in (
+            f"Google/Chrome/Application/{cand_name}",
+            f"Microsoft/Edge/Application/{cand_name}",
+            f"Microsoft VS Code/{cand_name}",
+            f"Spotify/{cand_name}",
+        ):
+            p = Path(base) / rel
+            if p.is_file() and p.name.lower() == cand_name.lower():
+                parts[0] = str(p)
+                return None, parts
+
+    if low == "spotify":
+        return "https://open.spotify.com", None
+    if low == "whatsapp":
+        return "https://web.whatsapp.com", None
 
     return None, parts
 
@@ -281,15 +386,24 @@ class WindowsDriver(PlatformDriver):
             if not raw:
                 raise ValueError("open_app action requires non-empty app")
             uri, parts = _resolve_windows_app(raw)
-            if uri is not None:
-                if sys.platform == "win32":
-                    os.startfile(uri)  # noqa: S606 - validated safe URI scheme only
+            try:
+                if uri is not None:
+                    if sys.platform == "win32":
+                        os.startfile(uri)  # noqa: S606 - validated safe URI scheme only
+                    else:
+                        subprocess.Popen(["xdg-open", uri], shell=False)
+                elif parts:
+                    subprocess.Popen(parts, shell=False)
                 else:
-                    subprocess.Popen(["xdg-open", uri], shell=False)
-            elif parts:
-                subprocess.Popen(parts, shell=False)
-            else:
-                raise ValueError("open_app action parsed to empty command")
+                    raise ValueError("open_app action parsed to empty command")
+            except FileNotFoundError as exc:
+                hit = resolve_start_app(raw, allow_refresh=True)
+                if hit is not None:
+                    _u, retry_parts = _launch_spec_for_appid(hit[1])
+                    if retry_parts:
+                        subprocess.Popen(retry_parts, shell=False)
+                        return
+                raise FileNotFoundError(f"Could not find installed app '{raw}' on this PC.") from exc
         elif kind == "focus_window":
             title = (action.window_title or "").strip()
             if not title:
