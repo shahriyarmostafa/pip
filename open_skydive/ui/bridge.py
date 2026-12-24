@@ -397,6 +397,16 @@ class HudBridge:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def list_ollama_models(self) -> list[str]:
+        """Return locally installed Ollama models from loopback 127.0.0.1."""
+        router = getattr(self._agent, "router", None)
+        if router is None or not hasattr(router, "list_ollama_models"):
+            return []
+        try:
+            return list(router.list_ollama_models())
+        except Exception:
+            return []
+
     def get_model_catalog(self, force_refresh: bool = False) -> dict[str, Any]:
         """Return free OpenRouter text and vision model pools."""
         router = getattr(self._agent, "router", None)
@@ -431,6 +441,9 @@ class HudBridge:
             "max_calls_per_task": int(getattr(cfg, "max_calls_per_task", 8)),
             "session_turn_limit": int(getattr(cfg, "session_turn_limit", 5)),
             "active_avatar": self._active_avatar,
+            "llm_provider": str(getattr(cfg, "llm_provider", "openrouter")),
+            "ollama_base_url": str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")),
+            "ollama_model": str(getattr(cfg, "ollama_model", "gemma4:e2b")),
             "text_model_priority": list(getattr(cfg, "text_model_priority", [])),
             "vision_model_priority": list(getattr(cfg, "vision_model_priority", [])),
             "blocked_processes": list(getattr(cfg, "blocked_processes", [])),
@@ -528,6 +541,24 @@ class HudBridge:
             st = max(0, min(30, int(updates["session_turn_limit"])))
             cfg.session_turn_limit = st
             persist["session_turn_limit"] = st
+
+        if "llm_provider" in updates:
+            prov = str(updates["llm_provider"]).strip().lower()
+            if prov in ("ollama", "hybrid", "openrouter"):
+                cfg.llm_provider = prov
+                persist["llm_provider"] = prov
+
+        if "ollama_model" in updates:
+            om = str(updates["ollama_model"]).strip()
+            if om:
+                cfg.ollama_model = om
+                persist["ollama_model"] = om
+
+        if "ollama_base_url" in updates:
+            url = str(updates["ollama_base_url"]).strip().rstrip("/")
+            if url:
+                cfg.ollama_base_url = url
+                persist["ollama_base_url"] = url
 
         if "text_model_priority" in updates and isinstance(updates["text_model_priority"], list):
             clean = [str(m).strip() for m in updates["text_model_priority"] if str(m).strip()]

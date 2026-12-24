@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import time
+from urllib.parse import urlparse
 from typing import Any
 
 import httpx
@@ -158,6 +159,47 @@ class BudgetTracker:
         return new_count
 
 
+_ALLOWED_OLLAMA_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+
+def _validate_ollama_url(url: str) -> str:
+    clean = (url or "http://127.0.0.1:11434").strip().rstrip("/")
+    parsed = urlparse(clean)
+    if parsed.scheme != "http" or (parsed.hostname or "").lower() not in _ALLOWED_OLLAMA_HOSTS:
+        raise ValueError(f"Ollama URL must be local loopback (127.0.0.1/localhost): {url!r}")
+    return clean
+
+
+def _convert_messages_for_ollama(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for msg in messages:
+        role = str(msg.get("role") or "user")
+        content = msg.get("content")
+        if isinstance(content, list):
+            texts: list[str] = []
+            images: list[str] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    texts.append(str(part))
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    texts.append(str(part.get("text") or ""))
+                elif ptype == "image_url":
+                    raw_url = str((part.get("image_url") or {}).get("url") or "")
+                    if "," in raw_url and raw_url.startswith("data:"):
+                        images.append(raw_url.split(",", 1)[1])
+                    elif raw_url:
+                        images.append(raw_url)
+            out: dict[str, Any] = {"role": role, "content": "\n".join(t for t in texts if t)}
+            if images:
+                out["images"] = images
+            converted.append(out)
+        else:
+            converted.append({"role": role, "content": str(content or "")})
+    return converted
+
+
 class OpenRouterClient:
     """Zero-spend OpenRouter client restricted exclusively to OpenRouter's v1 API."""
 
@@ -304,6 +346,101 @@ class OpenRouterClient:
             return None
         return content
 
+    def _ollama_url(self, path: str) -> str:
+        base = _validate_ollama_url(getattr(self._config, "ollama_base_url", "http://127.0.0.1:11434"))
+        return f"{base}{path}"
+
+    def list_ollama_models(self) -> list[str]:
+        """Query local loopback Ollama /api/tags and return installed model names."""
+        try:
+            url = self._ollama_url("/api/tags")
+        except ValueError:
+            return []
+        try:
+            resp = self._http_client.get(url, timeout=httpx.Timeout(2.0, connect=1.0))
+            resp.raise_for_status()
+            payload = resp.json()
+            models = payload.get("models") if isinstance(payload, dict) else []
+            if not isinstance(models, list):
+                return []
+            return [
+                str(m["name"]).strip()
+                for m in models
+                if isinstance(m, dict) and str(m.get("name") or "").strip()
+            ]
+        except Exception:
+            return []
+
+    def _audit_ollama_call(
+        self,
+        model_id: str,
+        vision: bool,
+        status: int | str,
+        request_bytes: int,
+        response_bytes: int,
+    ) -> None:
+        if self._audit is None:
+            return
+        self._audit.record(
+            {
+                "event": "ollama_chat",
+                "model": model_id,
+                "mode": "vision" if vision else "text",
+                "status": status,
+                "request_bytes": request_bytes,
+                "response_bytes": response_bytes,
+            }
+        )
+
+    def _chat_ollama(self, messages: list[dict[str, Any]], vision: bool) -> tuple[str, str]:
+        url = self._ollama_url("/api/chat")
+        model_name = str(getattr(self._config, "ollama_model", "gemma4:e2b") or "gemma4:e2b").strip()
+        ollama_messages = _convert_messages_for_ollama(messages)
+        body = json.dumps(
+            {
+                "model": model_name,
+                "messages": ollama_messages,
+                "stream": False,
+                "think": False,
+                "format": "json",
+                "options": {"num_ctx": 8192, "num_predict": 512},
+            }
+        ).encode("utf-8")
+        req_bytes = len(body)
+        try:
+            resp = self._http_client.post(
+                url,
+                content=body,
+                headers={"Content-Type": "application/json"},
+                timeout=httpx.Timeout(60.0, connect=2.0),
+            )
+        except httpx.TimeoutException:
+            self._audit_ollama_call(model_name, vision, "timeout", req_bytes, 0)
+            raise NoFreeModelError(f"Local Ollama timed out ({model_name})")
+        except httpx.HTTPError:
+            self._audit_ollama_call(model_name, vision, "offline", req_bytes, 0)
+            raise NoFreeModelError(f"Local Ollama unreachable at {url}")
+
+        resp_bytes = len(resp.content)
+        if resp.status_code >= 400:
+            self._audit_ollama_call(model_name, vision, resp.status_code, req_bytes, resp_bytes)
+            raise NoFreeModelError(f"Local Ollama error {resp.status_code} ({model_name})")
+
+        try:
+            payload = resp.json()
+        except ValueError:
+            self._audit_ollama_call(model_name, vision, "invalid_json", req_bytes, resp_bytes)
+            raise NoFreeModelError(f"Local Ollama returned invalid JSON ({model_name})")
+
+        msg = payload.get("message") if isinstance(payload, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            self._audit_ollama_call(model_name, vision, "empty_content", req_bytes, resp_bytes)
+            raise NoFreeModelError(f"Local Ollama returned empty content ({model_name})")
+
+        self._audit_ollama_call(model_name, vision, resp.status_code, req_bytes, resp_bytes)
+        return content, f"ollama/{model_name}"
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -311,7 +448,16 @@ class OpenRouterClient:
         override_budget: bool = False,
         max_attempts: int = 4,
     ) -> tuple[str, str]:
-        """Send a chat completion request to an eligible :free model with cooldown rotation."""
+        """Send a chat completion via local Ollama, hybrid fallback, or OpenRouter :free pool."""
+        provider = str(getattr(self._config, "llm_provider", "openrouter") or "openrouter").strip().lower()
+        if provider == "ollama":
+            return self._chat_ollama(messages, vision)
+        if provider == "hybrid":
+            try:
+                return self._chat_ollama(messages, vision)
+            except NoFreeModelError:
+                pass
+
         text_pool, vision_pool = self.refresh_catalog()
         pool = vision_pool if vision else text_pool
         if not pool:
@@ -327,7 +473,7 @@ class OpenRouterClient:
         url = self._endpoint("/chat/completions")
         for model_id in eligible[:max_attempts]:
             self.budget.consume(override=override_budget)
-            body = json.dumps({"model": model_id, "messages": messages, "max_tokens": 512}).encode("utf-8")
+            body = json.dumps({"model": model_id, "messages": messages, "max_tokens": 1024}).encode("utf-8")
             req_bytes = len(body)
 
             try:
@@ -342,7 +488,7 @@ class OpenRouterClient:
                 continue
 
             resp_bytes = len(resp.content)
-            if resp.status_code in (403, 404, 429):
+            if resp.status_code in (400, 403, 404, 429):
                 self._set_cooldown(model_id, _COOLDOWN_RATE_OR_POLICY_SECONDS)
                 self._audit_call(model_id, vision, resp.status_code, req_bytes, resp_bytes)
                 continue

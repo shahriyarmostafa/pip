@@ -61,6 +61,9 @@ class AppConfig:
     stt_model_size: str = "tiny.en"
     auto_listen: bool = True
     auto_submit_voice: bool = True
+    llm_provider: str = "openrouter"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "gemma4:e2b"
     active_avatar: str = "sakura"
     text_model_priority: list[str] = field(default_factory=list)
     vision_model_priority: list[str] = field(default_factory=list)

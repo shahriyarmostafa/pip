@@ -315,3 +315,56 @@ def test_partition_free_models_deprioritizes_slow_reasoning_models():
         "vendor/deep-thinking:free",
         "vendor/other-r1:free",
     }
+
+
+def test_router_ollama_local_and_hybrid_fallback(tmp_path: Path):
+    calls: list[tuple[str, dict]] = []
+    ollama_online = True
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8")) if req.content else {}
+        calls.append((str(req.url), body))
+        if req.url.host == "127.0.0.1":
+            if not ollama_online:
+                raise httpx.ConnectError("offline")
+            return httpx.Response(200, json={"message": {"content": '{"actions":[{"type":"done","message":"local"}],"done":true}'}})
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [
+                {"id": "bad/one:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+                {"id": "good/two:free", "pricing": {"prompt": "0", "completion": "0"}, "architecture": {"input_modalities": ["text"]}},
+            ]})
+        if body.get("model") == "bad/one:free":
+            return httpx.Response(400, json={"error": {"message": "bad request"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"actions":[{"type":"done","message":"cloud"}],"done":true}'}}]})
+
+    cfg = load_config(tmp_path)
+    cfg.llm_provider = "ollama"
+    cfg.ollama_model = "gemma4:e2b"
+    cfg.ollama_base_url = "http://127.0.0.1:11434"
+    client = OpenRouterClient(
+        cfg,
+        "sk-or-test",
+        tmp_path / "state",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    content, model_id = client.chat([{"role": "user", "content": "hi"}], vision=False)
+    assert "local" in content
+    assert model_id == "ollama/gemma4:e2b"
+    assert client.budget.count == 0
+    assert calls[0][1]["think"] is False
+    assert calls[0][1]["format"] == "json"
+
+    # Non-loopback Ollama URL is rejected
+    cfg.ollama_base_url = "https://evil.example.com"
+    with pytest.raises(ValueError, match="loopback"):
+        client.chat([{"role": "user", "content": "hi"}], vision=False)
+
+    # Hybrid falls back to OpenRouter and rotates past 400 Bad Request
+    cfg.ollama_base_url = "http://127.0.0.1:11434"
+    cfg.llm_provider = "hybrid"
+    ollama_online = False
+    content2, model_id2 = client.chat([{"role": "user", "content": "hi"}], vision=False)
+    assert "cloud" in content2
+    assert model_id2 == "good/two:free"
+    assert client.budget.count == 2

@@ -665,6 +665,33 @@ class SkydiveDashboardWindow(QWidget):
         h.setObjectName("pageTitle")
         lay.addWidget(h)
 
+        c0, l0 = _card()
+        sec0 = QLabel("ENGINE / LOCAL GEMMA 4 (OLLAMA)")
+        sec0.setObjectName("sectionLabel")
+        l0.addWidget(sec0)
+
+        row_prov = QHBoxLayout()
+        row_prov.addWidget(QLabel("Provider"))
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItem("Hybrid (Local Gemma 4 → OpenRouter :free)", "hybrid")
+        self.provider_combo.addItem("Local Only (Ollama — 100% Offline)", "ollama")
+        self.provider_combo.addItem("Cloud Only (OpenRouter :free)", "openrouter")
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        row_prov.addWidget(self.provider_combo, 1)
+        l0.addLayout(row_prov)
+
+        row_ol = QHBoxLayout()
+        row_ol.addWidget(QLabel("Local Model"))
+        self.ollama_combo = QComboBox()
+        self.ollama_combo.setEditable(True)
+        self.ollama_combo.currentTextChanged.connect(self._on_ollama_model_changed)
+        ref_ol = QPushButton("Refresh Local")
+        ref_ol.clicked.connect(self._refresh_ollama_models)
+        row_ol.addWidget(self.ollama_combo, 1)
+        row_ol.addWidget(ref_ol)
+        l0.addLayout(row_ol)
+        lay.addWidget(c0)
+
         c1, l1 = _card()
         sec1 = QLabel("DAILY $0 FREE REQUEST CAP")
         sec1.setObjectName("sectionLabel")
@@ -883,6 +910,10 @@ class SkydiveDashboardWindow(QWidget):
             self.limit_spin.setValue(int(settings.get("daily_request_limit", 50)))
             self.max_calls_spin.setValue(int(settings.get("max_calls_per_task", 8)))
             self.turns_spin.setValue(int(settings.get("session_turn_limit", 5)))
+            prov_idx = self.provider_combo.findData(settings.get("llm_provider", "openrouter"))
+            if prov_idx >= 0:
+                self.provider_combo.setCurrentIndex(prov_idx)
+            self._refresh_ollama_models(selected=str(settings.get("ollama_model", "gemma4:e2b")))
             self._update_budget(int(settings.get("count", 0)), int(settings.get("limit", 50)))
 
             self.blocked_list.clear()
@@ -1091,6 +1122,38 @@ class SkydiveDashboardWindow(QWidget):
             self.models_status.setText(
                 f"Loaded {len(text_models)} free text + {len(vision_models)} free vision models ($0 only)."
             )
+        finally:
+            self._updating_ui = prev
+
+    def _on_provider_changed(self, idx: int) -> None:
+        if self._updating_ui or idx < 0:
+            return
+        prov = str(self.provider_combo.itemData(idx) or "openrouter")
+        self._save_setting("llm_provider", prov)
+
+    def _on_ollama_model_changed(self, model_name: str) -> None:
+        if self._updating_ui:
+            return
+        clean = (model_name or "").strip()
+        if clean:
+            self._save_setting("ollama_model", clean)
+
+    def _refresh_ollama_models(self, _checked: bool = False, selected: str | None = None) -> None:
+        target = selected if selected is not None else str(self._bridge.get_settings().get("ollama_model", "gemma4:e2b"))
+        prev = self._updating_ui
+        self._updating_ui = True
+        try:
+            models = self._bridge.list_ollama_models()
+            if target and target not in models:
+                models.insert(0, target)
+            self.ollama_combo.clear()
+            for m in models:
+                self.ollama_combo.addItem(m)
+            idx = self.ollama_combo.findText(target)
+            if idx >= 0:
+                self.ollama_combo.setCurrentIndex(idx)
+            else:
+                self.ollama_combo.setEditText(target)
         finally:
             self._updating_ui = prev
 

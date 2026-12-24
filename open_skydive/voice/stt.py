@@ -240,7 +240,7 @@ class OptionalVoiceSTT:
         self,
         on_speech_start: Callable[[], None],
         on_utterance: Callable[[Any, int], None],
-        silence_seconds: float = 1.0,
+        silence_seconds: float = 1.6,
         speech_threshold: float = 0.022,
     ) -> None:
         """Continuously monitor mic with pre-roll + silence auto-stop for hands-free commands."""
