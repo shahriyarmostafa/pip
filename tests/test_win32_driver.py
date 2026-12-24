@@ -316,3 +316,20 @@ def test_find_desktop_window_process_name_zero_width_and_observe_skips_overlay()
         driver.execute(Action(type="maximize_window", window_title="Microsoft Edge"), [])
         mock_min.assert_called_once_with("Antigravity")
         mock_max.assert_called_once_with("Microsoft Edge")
+
+
+def test_agent_cursor_overlay_renders_black_pointer_and_ripple():
+    from open_skydive.ui.target_overlay import CURSOR_H, CURSOR_W, TargetOverlay, render_agent_cursor_frame
+
+    idle_buf = render_agent_cursor_frame(ripple_progress=None, opacity=1.0)
+    assert len(idle_buf) == CURSOR_W * CURSOR_H * 4
+    # Must contain visible pixels (non-zero alpha).
+    assert any(idle_buf[i + 3] > 200 for i in range(0, len(idle_buf), 4))
+
+    ripple_buf = render_agent_cursor_frame(ripple_progress=0.4, opacity=1.0)
+    assert len(ripple_buf) == CURSOR_W * CURSOR_H * 4
+    assert ripple_buf != idle_buf
+
+    overlay = TargetOverlay()
+    overlay.fade_out(delay_s=0.0)
+    overlay.close()

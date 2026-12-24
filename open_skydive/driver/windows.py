@@ -365,12 +365,14 @@ class WindowsDriver(PlatformDriver):
             win32_input.mouse_click(x, y, button="right", double=False)
         elif kind == "hover":
             x, y = _resolve_target_point(action, elements)
+            self._notify_pointer(x, y)
             win32_input.mouse_move(x, y)
         elif kind == "drag":
             if action.x is None or action.y is None or action.end_x is None or action.end_y is None:
                 raise ValueError("drag action requires x, y, end_x, and end_y")
             self._notify_pointer(action.x, action.y)
             win32_input.mouse_drag(action.x, action.y, action.end_x, action.end_y)
+            self._notify_pointer(action.end_x, action.end_y)
         elif kind == "type":
             if action.target_id is not None or (action.x is not None and action.y is not None):
                 x, y = _resolve_target_point(action, elements)

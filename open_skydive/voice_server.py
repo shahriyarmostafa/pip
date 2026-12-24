@@ -669,6 +669,13 @@ class AgentBridgeRuntime:
                 changed = True
             if changed:
                 self._bump_locked()
+        if etype in ("done", "error", "blocked") and self._app is not None:
+            overlay = getattr(self._app, "overlay", None)
+            if overlay is not None and hasattr(overlay, "fade_out"):
+                try:
+                    overlay.fade_out(delay_s=0.0 if evt.get("aborted") else 0.9)
+                except Exception:
+                    pass
 
     def run(self, goal: str) -> dict[str, Any]:
         clean = (goal or "").strip()
@@ -794,6 +801,12 @@ class AgentBridgeRuntime:
         app = self._ensure_app()
         self._chat_cancel.set()
         app.agent.stop()
+        overlay = getattr(app, "overlay", None)
+        if overlay is not None and hasattr(overlay, "fade_out"):
+            try:
+                overlay.fade_out(delay_s=0.0)
+            except Exception:
+                pass
         with self._cond:
             self._running = False
             self._confirm = None
@@ -818,6 +831,12 @@ class AgentBridgeRuntime:
         else:
             app.agent.cancel_confirmation()
             app.agent.stop()
+        overlay = getattr(app, "overlay", None)
+        if overlay is not None and hasattr(overlay, "fade_out"):
+            try:
+                overlay.fade_out(delay_s=0.0)
+            except Exception:
+                pass
         return {"ok": True}
 
     def resume(self) -> dict[str, Any]:
