@@ -1,0 +1,5 @@
+{
+  "identifier": "default",
+  "windows": ["main", "caption"],
+  "permissions": ["core:default"]
+}

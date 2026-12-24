@@ -11,3 +11,10 @@ __pycache__/
 .venv/
 .cache/
 *.egg-info/
+node_modules/
+companion-island/dist/
+companion-island/dist-demo/
+companion-island/.npm-cache/
+companion-island/src-tauri/target/
+companion-island/src-tauri/gen/
+companion-island/companion-demo.html

@@ -1,0 +1,174 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { Button, Icon, Orbit } from './ui';
+import { reveal, spring } from './motion';
+import type { AgentEvent } from './machine';
+import type { Settings } from './store';
+import type { Controller, Chat } from './useCompanion';
+
+const status: Partial<Record<AgentEvent, string>> = {
+  listening: 'Listening', processing: 'Thinking', streaming: 'Replying', speaking: 'Speaking',
+  error: 'Something went wrong', interrupted: 'Stopped', completed: 'Done',
+};
+
+// Survives the panel stepping aside for a voice exchange.
+let draft = '';
+
+export function Conversation({ c }: { c: Controller }) {
+  const [view, setView] = useState<'chat' | 'history' | 'settings'>('chat');
+  const [text, setText] = useState(draft);
+  draft = text;
+  const [copied, setCopied] = useState<number | null>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const stick = useRef(true);
+  const { activity } = c.state;
+  const busy = activity === 'processing' || activity === 'streaming' || activity === 'speaking';
+  const offline = activity === 'disconnected';
+  const messages = c.chat.messages;
+
+  useEffect(() => { input.current?.focus({ preventScroll: true }); }, [view]);
+  useLayoutEffect(() => { if (stick.current && log.current) log.current.scrollTop = log.current.scrollHeight; });
+  useLayoutEffect(() => {
+    const t = input.current;
+    if (!t) return;
+    t.style.height = '0px';
+    t.style.height = `${Math.min(108, t.scrollHeight)}px`;
+  }, [text, view]);
+
+  const submit = () => {
+    if (!text.trim() || busy || offline) return;
+    stick.current = true;
+    c.send(text);
+    setText('');
+  };
+  const copy = async (i: number, value: string) => {
+    try { await navigator.clipboard.writeText(value); setCopied(i); setTimeout(() => setCopied(null), 1400); }
+    catch { c.notify('Copy blocked', 'Select the text and copy it manually.'); }
+  };
+  const toggle = (v: 'history' | 'settings') => setView(view === v ? 'chat' : v);
+
+  return (
+    <div className="panel">
+      <header>
+        <Button icon="plus" label="New conversation" onClick={() => { c.newChat(); setView('chat'); }} />
+        <Button icon="history" label="History" active={view === 'history'} onClick={() => toggle('history')} />
+        <span className="gap" />
+        <Button icon="gear" label="Settings" active={view === 'settings'} onClick={() => toggle('settings')} />
+        <Button icon="close" label="Close (Esc)" onClick={c.close} />
+        <div className="title">
+          <strong>Companion</strong>
+          <span className={offline ? 'off' : ''}><i />{offline ? 'Model unavailable' : status[activity] ?? c.model ?? 'Connecting'}</span>
+        </div>
+      </header>
+
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div key={view} className="body" {...reveal}>
+          {view === 'settings' && <SettingsView s={c.settings} set={c.setSettings} />}
+          {view === 'history' && (
+            <div className="scroll">
+              {c.chats.filter(x => x.messages.length).map((x: Chat) => (
+                <button key={x.id} className="row" onClick={() => { c.selectChat(x.id); setView('chat'); }}>
+                  <span>{x.messages[0].content}</span><small>{x.messages.length} messages</small>
+                </button>
+              ))}
+              {!c.chats.some(x => x.messages.length) && <p className="empty">Past conversations appear here.</p>}
+            </div>
+          )}
+          {view === 'chat' && (
+            <div className="scroll" ref={log} aria-live="polite"
+              onScroll={e => { const t = e.currentTarget; stick.current = t.scrollHeight - t.scrollTop - t.clientHeight < 40; }}>
+              {!messages.length && (
+                <div className="empty">
+                  <h2>What are we working on?</h2>
+                  {['Plan my study session', 'Explain binary search', 'Help me debug an idea'].map(p => (
+                    <button key={p} className="suggest" disabled={busy || offline} onClick={() => c.send(p)}>{p}</button>
+                  ))}
+                </div>
+              )}
+              {messages.map((m, i) => {
+                const last = i === messages.length - 1;
+                return (
+                  <motion.div key={`${c.chat.id}-${i}`} className={`msg ${m.role}`}
+                    initial={{ opacity: 0, y: 10, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={spring.content}>
+                    <div className="text">
+                      {m.content || (last && busy ? <Orbit /> : <em>No reply</em>)}
+                      {last && activity === 'streaming' && <span className="caret" />}
+                    </div>
+                    {m.role === 'assistant' && !(last && busy) && (
+                      <div className="actions">
+                        <Button label="Copy reply" onClick={() => copy(i, m.content)}><Icon name={copied === i ? 'check' : 'copy'} /></Button>
+                        {last && <Button icon="redo" label="Regenerate" onClick={c.regenerate} />}
+                      </div>
+                    )}
+                  </motion.div>
+                );
+              })}
+            </div>
+          )}
+        </motion.div>
+      </AnimatePresence>
+
+      {view === 'chat' && c.pendingConfirm && (
+        <div style={{ margin: '0 10px 8px', padding: '10px 12px', borderRadius: 14, background: 'var(--raised)', border: '1px solid var(--accent)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <strong style={{ fontSize: 12.5 }}>{c.pendingConfirm.speak || 'Confirm action'}</strong>
+          {c.pendingConfirm.reasons.length > 0 && (
+            <small style={{ color: 'var(--dim)' }}>{c.pendingConfirm.reasons.join(' · ')}</small>
+          )}
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+            <button className="suggest" style={{ padding: '4px 12px', fontSize: 12 }} onClick={c.cancelConfirm}>Cancel</button>
+            <button className="suggest" style={{ padding: '4px 12px', fontSize: 12, background: 'var(--accent)', color: 'var(--surface)', fontWeight: 600 }} onClick={c.allowConfirm}>Allow</button>
+          </div>
+        </div>
+      )}
+
+      {view === 'chat' && (
+        <footer>
+          <Button icon="voice" label="Voice conversation" active={c.voiceMode} onClick={c.toggleVoice} />
+          <div className="field">
+            <textarea ref={input} rows={1} value={text} placeholder={offline ? 'Start Ollama to chat' : 'Ask anything'}
+                  aria-label="Message" onChange={e => setText(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
+          </div>
+          <Button icon="mic" label="Microphone" active={activity === 'listening'} onClick={c.toggleMic} className="mic" />
+          {busy
+            ? <Button icon="stop" label="Stop" className="primary" onClick={c.stop} />
+            : <Button icon="send" label="Send" className="primary" onClick={submit} />}
+        </footer>
+      )}
+    </div>
+  );
+}
+
+function SettingsView({ s, set }: { s: Settings; set: (p: Partial<Settings>) => void }) {
+  const flag = (key: 'reduced' | 'autoHide' | 'dnd' | 'speak' | 'useMic' | 'handsFree', label: string) => (
+    <label className="row"><span>{label}</span>
+      <input type="checkbox" role="switch" checked={s[key]} onChange={e => set({ [key]: e.target.checked })} />
+    </label>
+  );
+  return (
+    <div className="scroll">
+      <label className="row"><span>Appearance</span>
+        <select value={s.theme} onChange={e => set({ theme: e.target.value as Settings['theme'] })}>
+          <option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option>
+        </select>
+      </label>
+      {flag('handsFree', 'Hands-free voice (always listening)')}
+      {flag('dnd', 'Focus mode (hold notifications)')}
+      {flag('autoHide', 'Hide when idle')}
+      {flag('reduced', 'Reduce motion')}
+      {flag('speak', 'Speak replies (on-device voices only)')}
+      {flag('useMic', 'Use real microphone for the waveform')}
+      <label className="row"><span>Model source</span>
+        <select value={s.backend} onChange={e => set({ backend: e.target.value as Settings['backend'] })}>
+          <option value="skydive">Skydive Agent</option><option value="ollama">Ollama Chat</option><option value="simulated">Simulated</option>
+        </select>
+      </label>
+      {(s.backend === 'ollama' || s.backend === 'skydive') && <>
+        <label className="row"><span>Address</span><input value={s.url} onChange={e => set({ url: e.target.value })} /></label>
+        <label className="row"><span>Model</span><input value={s.model} placeholder="First Gemma found" onChange={e => set({ model: e.target.value })} /></label>
+      </>}
+      <p className="hint">Ctrl or ⌘ + Shift + Space opens the panel. Ctrl or ⌘ + Shift + M starts listening.</p>
+    </div>
+  );
+}
