@@ -13,7 +13,45 @@ from typing import Any
 import httpx
 
 from open_skydive.config import AppConfig
+from open_skydive.models import SUPPORTED_ACTION_TYPES
 from open_skydive.privacy import AuditLogger
+
+_OLLAMA_PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "thought": {"type": "string"},
+        "speak": {"type": "string"},
+        "requires_confirm": {"type": "boolean"},
+        "actions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": list(SUPPORTED_ACTION_TYPES)},
+                    "target_id": {"type": "integer"},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "end_x": {"type": "integer"},
+                    "end_y": {"type": "integer"},
+                    "text": {"type": "string"},
+                    "keys": {"type": "array", "items": {"type": "string"}},
+                    "direction": {"type": "string"},
+                    "amount": {"type": "integer"},
+                    "app": {"type": "string"},
+                    "window_title": {"type": "string"},
+                    "seconds": {"type": "number"},
+                    "question": {"type": "string"},
+                    "message": {"type": "string"},
+                },
+                "required": ["type"],
+                "additionalProperties": False,
+            },
+        },
+        "done": {"type": "boolean"},
+    },
+    "required": ["thought", "speak", "requires_confirm", "actions", "done"],
+    "additionalProperties": False,
+}
 
 _COOLDOWN_RATE_OR_POLICY_SECONDS = 60.0
 _COOLDOWN_TRANSIENT_SECONDS = 30.0
@@ -402,9 +440,9 @@ class OpenRouterClient:
                 "messages": ollama_messages,
                 "stream": False,
                 "think": False,
-                "format": "json",
-                "keep_alive": "10m",
-                "options": {"num_ctx": 4096, "num_predict": 256, "num_thread": 3},
+                "format": _OLLAMA_PLAN_SCHEMA,
+                "keep_alive": "3m",
+                "options": {"num_ctx": 3072, "num_predict": 180, "num_thread": 2, "temperature": 0.1},
             }
         ).encode("utf-8")
         req_bytes = len(body)

@@ -118,6 +118,18 @@ def test_parse_plan_response_rejects_bad_json_and_unknown_action():
         parse_plan_response('{"thought":"missing actions"}')
     with pytest.raises(ValueError):
         parse_plan_response('{"actions":[{"type":"exec_bash","text":"rm -rf /"}]}')
+
+
+def test_parse_plan_response_coerces_numeric_strings_and_rejects_bad_strings():
+    plan = parse_plan_response(
+        '{"thought":"ok","speak":"","requires_confirm":false,'
+        '"actions":[{"type":"click","target_id":"3"},{"type":"wait","seconds":"1.5"}],"done":false}'
+    )
+    assert plan.actions[0].target_id == 3
+    assert plan.actions[1].seconds == 1.5
+
+    with pytest.raises(ValueError):
+        parse_plan_response('{"actions":[{"type":"click","target_id":"abc"}]}')
     with pytest.raises(ValueError):
         parse_plan_response(
             '{"actions":['

@@ -121,6 +121,18 @@ def test_try_instant_action_handles_conversational_youtube_phrasing() -> None:
     assert action.app == "https://www.youtube.com"
 
 
+def test_try_instant_action_handles_multi_sentence_rephrase_and_go_to() -> None:
+    drv = MagicMock()
+    reply = try_instant_action("How I want you to open YouTube? Open YouTube for me.", drv)
+    assert reply is not None and "youtube" in reply.lower()
+    assert drv.execute.call_args[0][0].app == "https://www.youtube.com"
+
+    drv.reset_mock()
+    reply_gh = try_instant_action("go to github", drv)
+    assert reply_gh is not None and "github" in reply_gh.lower()
+    assert drv.execute.call_args[0][0].app == "https://github.com"
+
+
 def test_agent_bridge_filters_internal_json_retry_steps() -> None:
     fake_app = SimpleNamespace(config=AppConfig(llm_provider="ollama"), driver=MagicMock(), agent=MagicMock())
     bridge = AgentBridgeRuntime(app_container=fake_app)

@@ -44,6 +44,19 @@ _SAFE_SITES: dict[str, str] = {
     "x": "https://x.com",
     "instagram": "https://www.instagram.com",
     "facebook": "https://www.facebook.com",
+    "netflix": "https://www.netflix.com",
+    "twitch": "https://www.twitch.tv",
+    "linkedin": "https://www.linkedin.com",
+    "amazon": "https://www.amazon.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "maps": "https://maps.google.com",
+    "google maps": "https://maps.google.com",
+    "drive": "https://drive.google.com",
+    "google drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "google docs": "https://docs.google.com",
+    "tiktok": "https://www.tiktok.com",
+    "telegram": "https://web.telegram.org",
 }
 
 _SAFE_APPS: dict[str, str] = {
@@ -76,7 +89,10 @@ _SAFE_APPS: dict[str, str] = {
     "powerpoint": "powerpoint",
 }
 
-_OPEN_RE = re.compile(r"^(?:please\s+)?(?:open|launch|start)\s+(?:up\s+)?(?:the\s+)?(.+?)[.!?]*$", re.IGNORECASE)
+_OPEN_RE = re.compile(
+    r"^(?:please\s+)?(?:open|launch|start|go\s+to|navigate\s+to|visit)\s+(?:up\s+)?(?:the\s+)?(.+?)[.!?]*$",
+    re.IGNORECASE,
+)
 _SEARCH_YT_RE = re.compile(
     r"^(?:please\s+)?(?:search\s+youtube\s+(?:for\s+)?|play\s+)(.+?)(?:\s+on\s+youtube)?[.!?]*$",
     re.IGNORECASE,
@@ -118,12 +134,8 @@ def _strip_conversational_filler(text: str) -> str:
     return clean
 
 
-def try_instant_action(goal: str, driver: Any) -> str | None:
-    """Fast-path safe unambiguous desktop actions (apps, known websites, web search) in <50ms."""
-    raw = (goal or "").strip()
-    if not raw or len(raw) > 240 or _SHELL_WORDS_RE.search(raw):
-        return None
-    text = _strip_conversational_filler(raw)
+def _try_instant_clause(clause: str, driver: Any) -> str | None:
+    text = _strip_conversational_filler(clause)
     if not text:
         return None
 
@@ -159,6 +171,21 @@ def try_instant_action(goal: str, driver: Any) -> str | None:
             _open_uri_safe(url, driver)
             return f"Done — I just opened {target}. What would you like me to do next?"
 
+    return None
+
+
+def try_instant_action(goal: str, driver: Any) -> str | None:
+    """Fast-path safe unambiguous desktop actions (apps, known websites, web search) in <50ms."""
+    raw = (goal or "").strip()
+    if not raw or len(raw) > 240 or _SHELL_WORDS_RE.search(raw):
+        return None
+
+    clauses = [part.strip() for part in re.split(r"[.?!;\n]+", raw) if part.strip()]
+    candidates = [*reversed(clauses), raw] if len(clauses) > 1 else [raw]
+    for candidate in candidates:
+        reply = _try_instant_clause(candidate, driver)
+        if reply is not None:
+            return reply
     return None
 
 
