@@ -200,7 +200,8 @@ class AgentController:
             return
         try:
             current = self.driver.active_window_info()
-            if "open skydive" in (current.title or "").lower():
+            title_low = (current.title or "").lower()
+            if "open skydive" in title_low or title_low.strip() == "companion":
                 self.driver.focus_hwnd(target_hwnd)
         except Exception:
             pass

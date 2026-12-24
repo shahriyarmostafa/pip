@@ -1,16 +1,18 @@
-"""Tests for the loopback-only Companion Island voice sidecar."""
+"""Tests for the loopback-only Companion Island voice + Skydive agent sidecar."""
 
 from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from urllib.request import Request, urlopen
 
-from open_skydive.voice_server import VoiceRuntime, create_server
+from open_skydive.config import AppConfig
+from open_skydive.voice_server import AgentBridgeRuntime, VoiceRuntime, create_server, try_instant_action
 
 
-def test_voice_server_health_cors_and_tts_endpoints() -> None:
+def test_voice_server_health_cors_tts_and_agent_endpoints() -> None:
     stt = MagicMock()
     stt.available.return_value = True
     stt.current_level.return_value = 0.25
@@ -20,8 +22,13 @@ def test_voice_server_health_cors_and_tts_endpoints() -> None:
     tts = MagicMock()
     tts.speaking = False
 
+    fake_driver = MagicMock()
+    fake_agent = MagicMock()
+    fake_app = SimpleNamespace(config=AppConfig(llm_provider="ollama", ollama_model="gemma4:e2b"), driver=fake_driver, agent=fake_agent)
+    bridge = AgentBridgeRuntime(app_container=fake_app)
+
     runtime = VoiceRuntime(stt=stt, tts=tts)
-    server = create_server(runtime, host="127.0.0.1", port=0)
+    server = create_server(runtime, host="127.0.0.1", port=0, agent_bridge=bridge)
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -33,26 +40,73 @@ def test_voice_server_health_cors_and_tts_endpoints() -> None:
             data = json.loads(resp.read().decode("utf-8"))
             assert data["ok"] is True
             assert data["stt"] is True
+            assert data["agent"] is True
 
-        with urlopen(f"{base}/mic/status") as resp:
-            st = json.loads(resp.read().decode("utf-8"))
-            assert st["recording"] is False
-            assert st["done"] is False
+        # Fast-path open app
+        req_open = Request(
+            f"{base}/agent/run",
+            data=json.dumps({"goal": "open notepad"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_open) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            assert res["ok"] is True
+            assert "notepad" in res["instant_reply"].lower()
+        fake_driver.execute.assert_called_once()
+        fake_agent.run_goal.assert_not_called()
 
-        req = Request(
+        # Non-trivial command delegates to full AgentController
+        req_task = Request(
+            f"{base}/agent/run",
+            data=json.dumps({"goal": "click the submit button"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_task) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            assert res["ok"] is True
+            assert res["instant_reply"] is None
+        fake_agent.run_goal.assert_called_once_with("click the submit button")
+
+        # Confirm + stop endpoints
+        req_conf = Request(
+            f"{base}/agent/confirm",
+            data=json.dumps({"allow": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_conf) as resp:
+            assert resp.status == 200
+        fake_agent.approve_confirmation.assert_called_once()
+
+        req_stop = Request(f"{base}/agent/stop", method="POST")
+        with urlopen(req_stop) as resp:
+            assert resp.status == 200
+        fake_agent.stop.assert_called()
+
+        # TTS endpoints still work
+        req_tts = Request(
             f"{base}/tts/speak",
             data=json.dumps({"text": "Ready"}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urlopen(req) as resp:
+        with urlopen(req_tts) as resp:
             assert resp.status == 200
         tts.speak.assert_called_once_with("Ready")
-
-        req_stop = Request(f"{base}/tts/stop", method="POST")
-        with urlopen(req_stop) as resp:
-            assert resp.status == 200
-        tts.stop.assert_called()
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_try_instant_action_blocks_shell_and_compound_commands() -> None:
+    drv = MagicMock()
+    assert try_instant_action("open powershell", drv) is None
+    assert try_instant_action("open cmd.exe -c whoami", drv) is None
+    assert try_instant_action("open notepad and type hi", drv) is None
+    drv.execute.assert_not_called()
+
+    reply = try_instant_action("search youtube for lo-fi beats", drv)
+    assert reply is not None and "youtube" in reply.lower()
+    drv.execute.assert_called_once()

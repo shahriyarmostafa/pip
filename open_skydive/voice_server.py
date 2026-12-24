@@ -1,14 +1,19 @@
-"""Loopback-only local voice sidecar (faster-whisper STT + offline SAPI5 TTS) for Companion Island."""
+"""Loopback-only local voice + Skydive computer-use sidecar for Companion Island."""
 
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+import re
+import sys
 import threading
 import time
 from typing import Any
+from urllib.parse import quote_plus
 
 from open_skydive.config import load_config
+from open_skydive.models import Action
 from open_skydive.voice.stt import OptionalVoiceSTT
 
 try:
@@ -18,6 +23,117 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 17420
+
+_SHELL_WORDS_RE = re.compile(
+    r"\b(?:cmd|powershell|pwsh|terminal|bash|wsl|regedit|format|shutdown|restart|delete|remove|rm|exec|script|\.bat|\.ps1|\.vbs|\.exe\s+-)\b",
+    re.IGNORECASE,
+)
+
+_SAFE_SITES: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "claude": "https://claude.ai",
+    "reddit": "https://www.reddit.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "discord web": "https://discord.com/app",
+    "spotify web": "https://open.spotify.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com",
+}
+
+_SAFE_APPS: dict[str, str] = {
+    "notepad": "notepad",
+    "note pad": "notepad",
+    "calculator": "calculator",
+    "calc": "calculator",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "edge": "edge",
+    "microsoft edge": "edge",
+    "browser": "https://www.google.com",
+    "file explorer": "file explorer",
+    "explorer": "file explorer",
+    "files": "file explorer",
+    "settings": "settings",
+    "windows settings": "settings",
+    "paint": "paint",
+    "mspaint": "paint",
+    "vs code": "vscode",
+    "vscode": "vscode",
+    "visual studio code": "vscode",
+    "code": "vscode",
+    "spotify": "spotify",
+    "discord": "discord",
+    "task manager": "task manager",
+    "snipping tool": "snipping tool",
+    "word": "word",
+    "excel": "excel",
+    "powerpoint": "powerpoint",
+}
+
+_OPEN_RE = re.compile(r"^(?:please\s+)?(?:open|launch|start)\s+(?:up\s+)?(?:the\s+)?(.+?)[.!?]*$", re.IGNORECASE)
+_SEARCH_YT_RE = re.compile(
+    r"^(?:please\s+)?(?:search\s+youtube\s+(?:for\s+)?|play\s+)(.+?)(?:\s+on\s+youtube)?[.!?]*$",
+    re.IGNORECASE,
+)
+_SEARCH_WEB_RE = re.compile(
+    r"^(?:please\s+)?(?:search(?:\s+for|\s+the\s+web\s+for|\s+google\s+for)?|google)\s+(.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+_DOMAIN_RE = re.compile(r"^(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(/.*)?$", re.IGNORECASE)
+
+
+def _open_uri_safe(uri: str, driver: Any) -> None:
+    if hasattr(driver, "execute"):
+        driver.execute(Action(type="open_app", app=uri), [])
+    elif sys.platform == "win32":
+        os.startfile(uri)  # noqa: S606
+
+
+def try_instant_action(goal: str, driver: Any) -> str | None:
+    """Fast-path safe unambiguous desktop actions (apps, known websites, web search) in <50ms."""
+    text = (goal or "").strip()
+    if not text or len(text) > 200 or _SHELL_WORDS_RE.search(text):
+        return None
+
+    m_yt = _SEARCH_YT_RE.match(text)
+    if m_yt and ("youtube" in text.lower() or text.lower().startswith("search youtube")):
+        query = m_yt.group(1).strip()
+        if query:
+            _open_uri_safe(f"https://www.youtube.com/results?search_query={quote_plus(query)}", driver)
+            return f"Opened YouTube search for “{query}”."
+
+    m_web = _SEARCH_WEB_RE.match(text)
+    if m_web:
+        query = m_web.group(1).strip()
+        if query:
+            _open_uri_safe(f"https://www.google.com/search?q={quote_plus(query)}", driver)
+            return f"Searching Google for “{query}”."
+
+    m_open = _OPEN_RE.match(text)
+    if m_open:
+        target = m_open.group(1).strip()
+        # Don't intercept compound instructions ("open notepad and type hello").
+        if re.search(r"\b(?:and|then)\b", target, re.IGNORECASE):
+            return None
+        low = target.lower()
+        if low in _SAFE_APPS:
+            driver.execute(Action(type="open_app", app=_SAFE_APPS[low]), [])
+            return f"Opened {target}."
+        if low in _SAFE_SITES:
+            _open_uri_safe(_SAFE_SITES[low], driver)
+            return f"Opened {target}."
+        if _DOMAIN_RE.match(target):
+            url = target if target.lower().startswith(("http://", "https://")) else f"https://{target}"
+            _open_uri_safe(url, driver)
+            return f"Opened {target}."
+
+    return None
 
 
 class _SpeechRunner:
@@ -77,6 +193,179 @@ class _SpeechRunner:
                 engine.stop()
             except Exception:
                 pass
+
+
+class AgentBridgeRuntime:
+    """Bridges Companion Island HTTP calls to Open Skydive's full AgentController + safe fast-path."""
+
+    def __init__(self, app_container: Any = None) -> None:
+        self._app = app_container
+        self._lock = threading.Lock()
+        self._run_id = 0
+        self._running = False
+        self._state = "idle"
+        self._steps: list[str] = []
+        self._reply = ""
+        self._confirm: dict[str, Any] | None = None
+        self._done = False
+        self._error = ""
+
+    def _ensure_app(self) -> Any:
+        if self._app is None:
+            from open_skydive.main import build_app
+
+            app = build_app()
+            app.agent._on_event = self._on_event
+            self._app = app
+        return self._app
+
+    @property
+    def model_name(self) -> str:
+        try:
+            app = self._ensure_app()
+            cfg = app.config
+            if getattr(cfg, "llm_provider", "openrouter") in ("ollama", "hybrid"):
+                return str(getattr(cfg, "ollama_model", "gemma4:e2b"))
+            return "openrouter:free"
+        except Exception:
+            return "gemma4:e2b"
+
+    def _on_event(self, evt: dict[str, Any]) -> None:
+        etype = evt.get("type")
+        with self._lock:
+            if etype == "state":
+                self._state = str(evt.get("state") or "idle")
+            elif etype == "step":
+                msg = str(evt.get("speak") or evt.get("message") or evt.get("action") or "").strip()
+                if msg and (not self._steps or self._steps[-1] != msg):
+                    self._steps.append(msg)
+                    self._steps = self._steps[-12:]
+            elif etype == "confirm":
+                self._confirm = {
+                    "type": "confirm",
+                    "thought": str(evt.get("thought") or ""),
+                    "speak": str(evt.get("speak") or "Confirm proposed action?"),
+                    "reasons": list(evt.get("reasons") or []),
+                    "actions": list(evt.get("actions") or []),
+                }
+                self._state = "confirm"
+            elif etype == "elevated":
+                self._confirm = {
+                    "type": "elevated",
+                    "thought": "",
+                    "speak": str(evt.get("message") or "Elevated window detected — resume?"),
+                    "reasons": ["Elevated (Administrator) foreground window"],
+                    "actions": [],
+                }
+                self._state = "confirm"
+            elif etype == "blocked":
+                self._reply = str(evt.get("reason") or "Blocked on protected window.")
+                self._done = True
+                self._running = False
+                self._confirm = None
+                self._state = "blocked"
+            elif etype == "budget":
+                self._reply = str(evt.get("message") or "Daily free request limit reached.")
+                self._done = True
+                self._running = False
+                self._confirm = None
+                self._state = "blocked"
+            elif etype == "error":
+                self._error = str(evt.get("message") or "Something went wrong.")
+                self._done = True
+                self._running = False
+                self._confirm = None
+                self._state = "error"
+            elif etype == "done":
+                self._reply = str(evt.get("message") or "Done.")
+                self._done = True
+                self._running = False
+                self._confirm = None
+                self._state = "idle" if evt.get("aborted") else "done"
+
+    def run(self, goal: str) -> dict[str, Any]:
+        clean = (goal or "").strip()
+        if not clean:
+            return {"ok": False, "error": "Goal cannot be empty."}
+        app = self._ensure_app()
+        # Instant safe fast-path for unambiguous app/site/search commands.
+        try:
+            instant = try_instant_action(clean, app.driver)
+        except Exception as exc:
+            instant = f"Couldn't launch that: {exc}"
+        if instant is not None:
+            with self._lock:
+                self._run_id += 1
+                rid = self._run_id
+                self._running = False
+                self._state = "done"
+                self._steps = [instant]
+                self._reply = instant
+                self._confirm = None
+                self._done = True
+                self._error = ""
+            return {"ok": True, "run_id": rid, "instant_reply": instant}
+
+        with self._lock:
+            self._run_id += 1
+            rid = self._run_id
+            self._running = True
+            self._state = "thinking"
+            self._steps = []
+            self._reply = ""
+            self._confirm = None
+            self._done = False
+            self._error = ""
+
+        app.agent.run_goal(clean)
+        return {"ok": True, "run_id": rid, "instant_reply": None}
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "run_id": self._run_id,
+                "running": self._running,
+                "state": self._state,
+                "steps": list(self._steps),
+                "reply": self._reply,
+                "confirm": dict(self._confirm) if self._confirm is not None else None,
+                "done": self._done,
+                "error": self._error,
+            }
+
+    def stop(self) -> dict[str, Any]:
+        app = self._ensure_app()
+        app.agent.stop()
+        with self._lock:
+            self._running = False
+            self._confirm = None
+            self._done = True
+            if not self._reply:
+                self._reply = "Stopped."
+            self._state = "idle"
+        return {"ok": True}
+
+    def confirm(self, allow: bool) -> dict[str, Any]:
+        app = self._ensure_app()
+        with self._lock:
+            kind = (self._confirm or {}).get("type", "confirm")
+            self._confirm = None
+        if allow:
+            if kind == "elevated":
+                app.agent.resume_elevated()
+            else:
+                app.agent.approve_confirmation()
+        else:
+            app.agent.cancel_confirmation()
+            app.agent.stop()
+        return {"ok": True}
+
+    def resume(self) -> dict[str, Any]:
+        app = self._ensure_app()
+        with self._lock:
+            self._confirm = None
+        app.agent.resume_elevated()
+        return {"ok": True}
 
 
 class VoiceRuntime:
@@ -167,7 +456,6 @@ class VoiceRuntime:
                     return
             now = time.monotonic()
             lvl = self.stt.current_level()
-            # current_level() is normalized rms * 14.0
             if lvl >= self._speech_threshold * 14.0:
                 if not heard_speech:
                     heard_speech = True
@@ -251,7 +539,12 @@ class VoiceRuntime:
         return {"ok": True}
 
 
-def make_handler(runtime: VoiceRuntime) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    runtime: VoiceRuntime,
+    agent_bridge: AgentBridgeRuntime | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    bridge = agent_bridge if agent_bridge is not None else AgentBridgeRuntime()
+
     class VoiceHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -281,12 +574,20 @@ def make_handler(runtime: VoiceRuntime) -> type[BaseHTTPRequestHandler]:
             if self.path.startswith("/health"):
                 self._send_json(
                     200,
-                    {"ok": True, "stt": runtime.stt.available(), "tts": pyttsx3 is not None},
+                    {
+                        "ok": True,
+                        "stt": runtime.stt.available(),
+                        "tts": pyttsx3 is not None,
+                        "agent": True,
+                        "model": bridge.model_name,
+                    },
                 )
             elif self.path.startswith("/mic/status"):
                 self._send_json(200, runtime.status())
             elif self.path.startswith("/tts/status"):
                 self._send_json(200, {"speaking": runtime.tts.speaking})
+            elif self.path.startswith("/agent/status"):
+                self._send_json(200, bridge.status())
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -295,8 +596,7 @@ def make_handler(runtime: VoiceRuntime) -> type[BaseHTTPRequestHandler]:
                 res = runtime.start()
                 self._send_json(200 if res.get("ok") else 500, res)
             elif self.path.startswith("/mic/stop"):
-                res = runtime.stop_sync()
-                self._send_json(200, res)
+                self._send_json(200, runtime.stop_sync())
             elif self.path.startswith("/mic/cancel"):
                 self._send_json(200, runtime.cancel())
             elif self.path.startswith("/tts/speak"):
@@ -306,6 +606,17 @@ def make_handler(runtime: VoiceRuntime) -> type[BaseHTTPRequestHandler]:
             elif self.path.startswith("/tts/stop"):
                 runtime.tts.stop()
                 self._send_json(200, {"ok": True})
+            elif self.path.startswith("/agent/run"):
+                body = self._read_json()
+                res = bridge.run(str(body.get("goal") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif self.path.startswith("/agent/stop"):
+                self._send_json(200, bridge.stop())
+            elif self.path.startswith("/agent/confirm"):
+                body = self._read_json()
+                self._send_json(200, bridge.confirm(bool(body.get("allow", False))))
+            elif self.path.startswith("/agent/resume"):
+                self._send_json(200, bridge.resume())
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -319,8 +630,9 @@ def create_server(
     runtime: VoiceRuntime,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
+    agent_bridge: AgentBridgeRuntime | None = None,
 ) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), make_handler(runtime))
+    return ThreadingHTTPServer((host, port), make_handler(runtime, agent_bridge=agent_bridge))
 
 
 def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
@@ -331,8 +643,9 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
         gain=cfg.mic_gain,
     )
     runtime = VoiceRuntime(stt=stt)
-    server = create_server(runtime, host=host, port=port)
-    print(f"Voice sidecar listening on http://{host}:{port} (stt={stt.available()})", flush=True)
+    agent_bridge = AgentBridgeRuntime()
+    server = create_server(runtime, host=host, port=port, agent_bridge=agent_bridge)
+    print(f"Skydive sidecar listening on http://{host}:{port} (stt={stt.available()}, agent=True)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

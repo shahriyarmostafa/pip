@@ -59,7 +59,8 @@ def should_escalate_to_vision(
         return True
     if _VISUAL_QUERY_RE.search(goal or ""):
         return True
-    if "open skydive" in (obs.window.title or "").lower():
+    title_low = (obs.window.title or "").lower()
+    if "open skydive" in title_low or title_low.strip() == "companion":
         return False
     return len(obs.elements) < min_uia_nodes
 

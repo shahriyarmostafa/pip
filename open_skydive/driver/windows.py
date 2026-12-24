@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import shlex
+import shutil
 import subprocess
+import sys
 import time
+from pathlib import Path
 from collections.abc import Callable
 from ctypes import wintypes
 
@@ -28,6 +32,110 @@ def _strip_outer_quotes(token: str) -> str:
     if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
         return token[1:-1]
     return token
+
+
+_SAFE_APP_ALIASES: dict[str, str] = {
+    "notepad": "notepad.exe",
+    "note pad": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "explorer": "explorer.exe",
+    "file explorer": "explorer.exe",
+    "files": "explorer.exe",
+    "settings": "ms-settings:",
+    "windows settings": "ms-settings:",
+    "paint": "mspaint.exe",
+    "mspaint": "mspaint.exe",
+    "task manager": "taskmgr.exe",
+    "taskmgr": "taskmgr.exe",
+    "snipping tool": "ms-screenclip:",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "vscode": "code.exe",
+    "vs code": "code.exe",
+    "visual studio code": "code.exe",
+    "code": "code.exe",
+    "spotify": "spotify.exe",
+    "discord": "discord.exe",
+    "word": "winword.exe",
+    "excel": "excel.exe",
+    "powerpoint": "powerpnt.exe",
+    "whatsapp": "https://web.whatsapp.com",
+}
+
+
+def _find_app_path_registry(exe_name: str) -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, None)
+                if isinstance(val, str) and val.strip() and Path(val.strip().strip('"')).is_file():
+                    return val.strip().strip('"')
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_windows_app(raw: str) -> tuple[str | None, list[str] | None]:
+    """Resolve friendly aliases, URIs, and Windows App Paths safely without shell=True."""
+    cleaned = raw.strip()
+    low = cleaned.lower()
+    if low in _SAFE_APP_ALIASES:
+        cleaned = _SAFE_APP_ALIASES[low]
+        low = cleaned.lower()
+
+    if low.startswith(("https://", "http://", "ms-settings:", "ms-screenclip:")):
+        return cleaned, None
+
+    parts = [_strip_outer_quotes(tok) for tok in shlex.split(cleaned, posix=False)]
+    if not parts:
+        raise ValueError("open_app action parsed to empty command")
+
+    exe = parts[0]
+    if len(parts) == 1 and exe.lower() in _SAFE_APP_ALIASES:
+        mapped = _SAFE_APP_ALIASES[exe.lower()]
+        if mapped.lower().startswith(("https://", "http://", "ms-settings:", "ms-screenclip:")):
+            return mapped, None
+        exe = mapped
+        parts[0] = mapped
+
+    if not Path(exe).is_file() and not shutil.which(exe):
+        cand_name = exe if exe.lower().endswith(".exe") else f"{exe}.exe"
+        reg_hit = _find_app_path_registry(cand_name)
+        if reg_hit:
+            parts[0] = reg_hit
+        else:
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            for base in (
+                os.environ.get("ProgramFiles", ""),
+                os.environ.get("ProgramFiles(x86)", ""),
+                str(Path(local_app) / "Programs") if local_app else "",
+            ):
+                if not base:
+                    continue
+                for rel in (
+                    f"Google/Chrome/Application/{cand_name}",
+                    f"Microsoft/Edge/Application/{cand_name}",
+                    f"Microsoft VS Code/{cand_name}",
+                    f"Spotify/{cand_name}",
+                ):
+                    p = Path(base) / rel
+                    if p.is_file() and p.name.lower() == cand_name.lower():
+                        parts[0] = str(p)
+                        break
+                if Path(parts[0]).is_file():
+                    break
+
+    return None, parts
 
 
 class WindowsDriver(PlatformDriver):
@@ -142,10 +250,16 @@ class WindowsDriver(PlatformDriver):
             raw = (action.app or "").strip()
             if not raw:
                 raise ValueError("open_app action requires non-empty app")
-            parts = [_strip_outer_quotes(tok) for tok in shlex.split(raw, posix=False)]
-            if not parts:
+            uri, parts = _resolve_windows_app(raw)
+            if uri is not None:
+                if sys.platform == "win32":
+                    os.startfile(uri)  # noqa: S606 - validated safe URI scheme only
+                else:
+                    subprocess.Popen(["xdg-open", uri], shell=False)
+            elif parts:
+                subprocess.Popen(parts, shell=False)
+            else:
                 raise ValueError("open_app action parsed to empty command")
-            subprocess.Popen(parts, shell=False)
         elif kind == "focus_window":
             title = (action.window_title or "").strip()
             if not title:
