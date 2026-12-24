@@ -363,3 +363,14 @@ def test_win32_ocr_find_text_match_prefers_standalone_and_supports_phrases():
         ]
     )
     assert [g.name for g in grouped] == ["Home", "Explore"]
+
+
+def test_win32_ocr_parse_json_scales_coordinates_to_physical_screen():
+    import json
+    from open_skydive.driver.win32_ocr import _parse_ocr_json
+
+    raw = json.dumps([{"t": "Reels", "x": 100, "y": 50, "w": 40, "h": 20, "l": 1}])
+    words = _parse_ocr_json(raw, offset_x=10, offset_y=20, scale_x=1.5, scale_y=1.25)
+    assert len(words) == 1
+    assert words[0].text == "Reels"
+    assert words[0].rect == Rect(left=160, top=82, right=220, bottom=107)

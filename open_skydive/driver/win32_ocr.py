@@ -381,7 +381,15 @@ class _WinRTOcrWorker:
         with self._lock:
             return self._start_locked()
 
-    def recognize_file(self, image_path: Path, offset_x: int, offset_y: int, timeout: float = 1.5) -> list[OcrWord]:
+    def recognize_file(
+        self,
+        image_path: Path,
+        offset_x: int,
+        offset_y: int,
+        timeout: float = 1.5,
+        scale_x: float = 1.0,
+        scale_y: float = 1.0,
+    ) -> list[OcrWord]:
         with self._lock:
             for attempt in range(2):
                 if not self._start_locked():
@@ -394,7 +402,7 @@ class _WinRTOcrWorker:
                 except Exception:
                     raw = None
                 if raw is not None:
-                    return _parse_ocr_json(raw, offset_x, offset_y)
+                    return _parse_ocr_json(raw, offset_x, offset_y, scale_x=scale_x, scale_y=scale_y)
                 self._stop_locked()
                 if attempt == 1:
                     return []
@@ -404,6 +412,16 @@ class _WinRTOcrWorker:
         if sys.platform != "win32" or rect.right <= rect.left or rect.bottom <= rect.top:
             return []
         img = win32_capture.capture_region_image(rect)
+        scale_x = 1.0
+        scale_y = 1.0
+        if img.width > 1280:
+            from PIL import Image
+
+            new_w = 1280
+            new_h = max(1, int(round(img.height * (new_w / img.width))))
+            scale_x = img.width / float(new_w)
+            scale_y = img.height / float(new_h)
+            img = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
         slot = self._frame_idx % 2
         self._frame_idx += 1
         frame_file = self._frame.with_name(f"{self._frame.stem}_{slot}{self._frame.suffix}")
@@ -412,14 +430,21 @@ class _WinRTOcrWorker:
             img.save(frame_file, format="BMP")
         except Exception:
             return []
-        return self.recognize_file(frame_file, rect.left, rect.top)
+        return self.recognize_file(frame_file, rect.left, rect.top, scale_x=scale_x, scale_y=scale_y)
 
     def shutdown(self) -> None:
         with self._lock:
             self._stop_locked()
 
 
-def _parse_ocr_json(raw: str, offset_x: int, offset_y: int) -> list[OcrWord]:
+def _parse_ocr_json(
+    raw: str,
+    offset_x: int,
+    offset_y: int,
+    *,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+) -> list[OcrWord]:
     try:
         parsed = json.loads(raw)
     except Exception:
@@ -433,10 +458,10 @@ def _parse_ocr_json(raw: str, offset_x: int, offset_y: int) -> list[OcrWord]:
         if not text:
             continue
         try:
-            x = int(item.get("x", 0)) + offset_x
-            y = int(item.get("y", 0)) + offset_y
-            w = int(item.get("w", 0))
-            h = int(item.get("h", 0))
+            x = int(round(int(item.get("x", 0)) * scale_x)) + offset_x
+            y = int(round(int(item.get("y", 0)) * scale_y)) + offset_y
+            w = max(1, int(round(int(item.get("w", 0)) * scale_x))) if int(item.get("w", 0)) > 0 else 0
+            h = max(1, int(round(int(item.get("h", 0)) * scale_y))) if int(item.get("h", 0)) > 0 else 0
             line = int(item.get("l", 0))
         except (TypeError, ValueError):
             continue

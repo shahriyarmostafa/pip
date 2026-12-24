@@ -593,3 +593,49 @@ def test_agent_does_not_abort_on_hover_scroll_pixel_change_and_reobserves_missin
     assert drv2.executed == []
     assert not any(e["type"] == "error" for e in events2)
     assert any(e["type"] == "done" for e in events2)
+
+
+def test_trim_silence_and_onnx_stt_backend(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from open_skydive.voice.stt import trim_silence
+
+    sr = 16000
+    lead = np.zeros(sr, dtype=np.float32)
+    speech = np.ones(int(sr * 0.5), dtype=np.float32) * 0.2
+    trail = np.zeros(sr, dtype=np.float32)
+    full = np.concatenate([lead, speech, trail])
+    trimmed = trim_silence(full, sample_rate=sr, threshold=0.01, pad_seconds=0.1)
+    assert trimmed.shape[0] < full.shape[0]
+    assert trimmed.shape[0] == int(sr * 0.7)
+
+    # All silence returns unchanged array
+    silent = np.zeros(8000, dtype=np.float32)
+    assert trim_silence(silent, sr).shape == silent.shape
+
+    calls = {}
+
+    class FakeOnnxModel:
+        def recognize(self, arr, sample_rate=16000):
+            calls["len"] = len(arr)
+            calls["sr"] = sample_rate
+            return "Open Instagram Reels."
+
+    def fake_load(name, quantization=None, providers=None, sess_options=None):
+        calls["model"] = name
+        calls["quant"] = quantization
+        return FakeOnnxModel()
+
+    fake_ort = SimpleNamespace(SessionOptions=lambda: SimpleNamespace(intra_op_num_threads=0, inter_op_num_threads=0))
+    fake_onnx_asr = SimpleNamespace(load_model=fake_load)
+    monkeypatch.setitem(sys.modules, "onnx_asr", fake_onnx_asr)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    stt = OptionalVoiceSTT(model_size="onnx:nemo-parakeet-tdt-0.6b-v2")
+    monkeypatch.setattr(stt, "_can_import", lambda: True)
+    assert stt.transcribe_audio(full, sr) == "Open Instagram Reels."
+    assert calls["model"] == "nemo-parakeet-tdt-0.6b-v2"
+    assert calls["quant"] == "int8"
+    assert calls["sr"] == sr
+    assert calls["len"] < full.shape[0]

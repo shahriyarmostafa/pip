@@ -1582,7 +1582,7 @@ class VoiceRuntime:
         self.stt.start_auto_listen(
             on_speech_start=_on_speech_start,
             on_utterance=_on_utterance,
-            silence_seconds=0.62,
+            silence_seconds=0.48,
             speech_threshold=0.011,
         )
 

@@ -126,13 +126,12 @@ def build_messages(
     clean_title = shield.redact_text(obs.window.title)
     clean_proc = shield.redact_text(obs.window.process_name)
     wr = obs.window.rect
+    win_w = max(0, wr.right - wr.left)
+    win_h = max(0, wr.bottom - wr.top)
     sections = [
         f"Goal: {clean_goal}",
-        (
-            f"Window: title={clean_title!r} process={clean_proc!r} "
-            f"rect=({wr.left},{wr.top},{wr.right},{wr.bottom}) "
-            f"elevated={obs.window.is_elevated}"
-        ),
+        f"Win: {clean_title} ({clean_proc}) {win_w}x{win_h}"
+        + (" [elev]" if obs.window.is_elevated else ""),
     ]
     if last_feedback:
         sections.append(f"Last feedback: {shield.redact_text(last_feedback)}")
@@ -142,13 +141,13 @@ def build_messages(
         if sys.platform == "win32":
             from open_skydive.driver import win32_uia
 
-            wins = win32_uia.list_desktop_windows(limit=6)
+            wins = win32_uia.list_desktop_windows(limit=5)
             if wins:
                 summary = ", ".join(
-                    f"{shield.redact_text(w.process_name or '')}:{shield.redact_text(w.title[:32])}"
+                    f"{shield.redact_text(w.process_name or '')}:{shield.redact_text(w.title[:24])}"
                     for w in wins
                 )
-                sections.append(f"Open windows: {summary}")
+                sections.append(f"Open: {summary}")
     except Exception:
         pass
     sections.append(f"Elements ({len(obs.elements)}):\n{_format_elements(obs, shield)}")

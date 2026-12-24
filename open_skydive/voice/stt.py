@@ -30,6 +30,26 @@ def resample_audio(audio: Any, src_rate: int, dst_rate: int = 16000) -> Any:
     return numpy.interp(x_new, x_old, flat).astype(numpy.float32)
 
 
+def trim_silence(
+    audio: Any,
+    sample_rate: int = 16000,
+    threshold: float = 0.008,
+    pad_seconds: float = 0.12,
+) -> Any:
+    """Trim leading and trailing dead silence while preserving short edge padding."""
+    numpy = importlib.import_module("numpy")
+    flat = numpy.asarray(audio, dtype=numpy.float32).reshape(-1)
+    if flat.size == 0 or sample_rate <= 0:
+        return flat
+    idx = numpy.flatnonzero(numpy.abs(flat) >= threshold)
+    if idx.size == 0:
+        return flat
+    pad = max(0, int(round(sample_rate * pad_seconds)))
+    start = max(0, int(idx[0]) - pad)
+    end = min(flat.size, int(idx[-1]) + 1 + pad)
+    return flat[start:end]
+
+
 class OptionalVoiceSTT:
     """Lazy push-to-talk recorder that never imports or downloads STT models until used."""
 
@@ -200,11 +220,44 @@ class OptionalVoiceSTT:
             finally:
                 stream.close()
 
+    def _is_onnx_model(self) -> bool:
+        return self._model_size.startswith("onnx:")
+
     def _can_import(self) -> bool:
-        return (
-            importlib.util.find_spec("sounddevice") is not None
-            and importlib.util.find_spec("faster_whisper") is not None
+        if importlib.util.find_spec("sounddevice") is None:
+            return False
+        if self._is_onnx_model():
+            return (
+                importlib.util.find_spec("onnx_asr") is not None
+                or importlib.util.find_spec("faster_whisper") is not None
+            )
+        return importlib.util.find_spec("faster_whisper") is not None
+
+    def _load_model_locked(self) -> Any:
+        if self._model is not None:
+            return self._model
+        if self._is_onnx_model():
+            onnx_asr = importlib.import_module("onnx_asr")
+            ort = importlib.import_module("onnxruntime")
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 4
+            so.inter_op_num_threads = 1
+            model_name = self._model_size.split(":", 1)[1].strip()
+            self._model = onnx_asr.load_model(
+                model_name,
+                quantization="int8",
+                providers=["CPUExecutionProvider"],
+                sess_options=so,
+            )
+            return self._model
+        faster_whisper = importlib.import_module("faster_whisper")
+        self._model = faster_whisper.WhisperModel(
+            self._model_size,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=4,
         )
+        return self._model
 
     def available(self) -> bool:
         """Return True when optional sounddevice and faster-whisper packages are installed."""
@@ -380,21 +433,14 @@ class OptionalVoiceSTT:
             self._stream = stream
 
     def prewarm(self) -> None:
-        """Eagerly load the Whisper model into memory on a background thread."""
+        """Eagerly load the STT model into memory on a background thread."""
         if not self.available():
             return
         with self._model_lock:
-            if self._model is None:
-                faster_whisper = importlib.import_module("faster_whisper")
-                self._model = faster_whisper.WhisperModel(
-                    self._model_size,
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=4,
-                )
+            self._load_model_locked()
 
     def transcribe_audio(self, audio: Any, rec_rate: int) -> str:
-        """Apply gain, resample to 16kHz, lazily load Whisper, and transcribe mono float32 audio."""
+        """Apply gain, resample to 16kHz, trim dead silence, lazily load model, and transcribe."""
         self._require_available()
         with self._lock:
             gain = self._gain
@@ -402,19 +448,18 @@ class OptionalVoiceSTT:
         arr = numpy.asarray(audio, dtype=numpy.float32).reshape(-1)
         arr = numpy.clip(arr * gain, -1.0, 1.0).astype(numpy.float32)
         arr = resample_audio(arr, rec_rate, self._sample_rate)
+        arr = trim_silence(arr, self._sample_rate)
         if arr.size < int(self._sample_rate * 0.1) or float(numpy.max(numpy.abs(arr))) < 1e-4:
             return ""
 
         with self._model_lock:
-            if self._model is None:
-                faster_whisper = importlib.import_module("faster_whisper")
-                self._model = faster_whisper.WhisperModel(
-                    self._model_size,
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=4,
-                )
-            model = self._model
+            model = self._load_model_locked()
+
+        if self._is_onnx_model():
+            out = model.recognize(arr, sample_rate=self._sample_rate)
+            if isinstance(out, (list, tuple)):
+                return " ".join(str(x).strip() for x in out if str(x).strip()).strip()
+            return str(out or "").strip()
 
         transcribe_kwargs: dict[str, Any] = {
             "beam_size": 1,
