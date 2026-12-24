@@ -5,6 +5,7 @@ import { reveal, spring } from './motion';
 import type { AgentEvent } from './machine';
 import type { Settings } from './store';
 import type { Controller, Chat } from './useCompanion';
+import { isDesktop, quitDesktop } from './desktop';
 
 const status: Partial<Record<AgentEvent, string>> = {
   listening: 'Listening', processing: 'Thinking', streaming: 'Replying', speaking: 'Speaking',
@@ -56,6 +57,7 @@ export function Conversation({ c }: { c: Controller }) {
         <span className="gap" />
         <Button icon="gear" label="Settings" active={view === 'settings'} onClick={() => toggle('settings')} />
         <Button icon="close" label="Close (Esc)" onClick={c.close} />
+        {isDesktop && <Button icon="power" label="Quit Companion" onClick={quitDesktop} />}
         <div className="title">
           <strong>Companion</strong>
           <span className={offline ? 'off' : ''}><i />{offline ? 'Model unavailable' : status[activity] ?? c.model ?? 'Connecting'}</span>

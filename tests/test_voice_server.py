@@ -446,3 +446,20 @@ def test_try_instant_action_integravity_and_bare_site_chain_and_initial_seq() ->
 
     rt = VoiceRuntime(stt=MagicMock(), initial_seq=1000)
     assert rt.auto_status()["seq"] == 1000
+
+
+def test_sidecar_shutdown_endpoint_stops_server() -> None:
+    runtime = VoiceRuntime(stt=MagicMock())
+    server = create_server(runtime, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = Request(f"http://127.0.0.1:{port}/shutdown", method="POST")
+        with urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True}
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+    finally:
+        server.server_close()

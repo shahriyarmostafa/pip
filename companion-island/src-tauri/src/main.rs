@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{sync::Mutex, thread, time::Duration};
+use std::{io::Write, net::{SocketAddr, TcpStream}, sync::Mutex, thread, time::Duration};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -36,6 +36,23 @@ fn set_hit_rects(rects: Vec<[f64; 4]>, state: State<HitRects>) {
 #[tauri::command]
 fn get_caption(state: State<LatestCaption>) -> CaptionPayload {
     state.0.lock().unwrap().clone()
+}
+
+fn shutdown_sidecar() {
+    let addr: SocketAddr = "127.0.0.1:17420".parse().unwrap();
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.write_all(
+            b"POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    shutdown_sidecar();
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -123,7 +140,15 @@ fn main() {
     tauri::Builder::default()
         .manage(HitRects::default())
         .manage(LatestCaption::default())
-        .invoke_handler(tauri::generate_handler![set_hit_rects, set_caption, get_caption])
+        .invoke_handler(tauri::generate_handler![set_hit_rects, set_caption, get_caption, quit_app])
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    shutdown_sidecar();
+                    window.app_handle().exit(0);
+                }
+            }
+        })
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
@@ -172,7 +197,7 @@ fn main() {
                         "visible" => {
                             let _ = if win.is_visible().unwrap_or(true) { win.hide() } else { win.show() };
                         }
-                        "quit" => app.exit(0),
+                        "quit" => { shutdown_sidecar(); app.exit(0); }
                         _ => {}
                     }
                 })

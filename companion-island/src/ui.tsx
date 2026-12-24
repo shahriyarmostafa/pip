@@ -19,6 +19,7 @@ const paths = {
   plus: 'M12 5v14M5 12h14',
   voice: 'M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2',
   check: 'M5 12.5l4.5 4.5L19 7.5',
+  power: 'M12 3v8M6.5 6.8a8 8 0 1 0 11 0',
 };
 export type IconName = keyof typeof paths;
 

@@ -1,6 +1,13 @@
 // Native bridge. Does nothing in a browser.
 export const isDesktop = '__TAURI_INTERNALS__' in window;
 
+export function quitDesktop() {
+  if (!isDesktop) return;
+  import('@tauri-apps/api/core')
+    .then(({ invoke }) => invoke('quit_app'))
+    .catch(() => {});
+}
+
 export interface CaptionPush {
   text: string;
   heard: string;

@@ -14,7 +14,7 @@
     "windows": [{
       "label": "main", "title": "Companion", "width": 480, "height": 640,
       "transparent": true, "decorations": false, "alwaysOnTop": true, "resizable": false,
-      "skipTaskbar": true, "shadow": false, "visibleOnAllWorkspaces": true, "dragDropEnabled": false
+      "skipTaskbar": false, "shadow": false, "visibleOnAllWorkspaces": true, "dragDropEnabled": false
     }, {
       "label": "caption", "title": "Companion Caption", "url": "index.html?view=caption", "width": 380, "height": 280,
       "transparent": true, "decorations": false, "alwaysOnTop": true, "resizable": false,

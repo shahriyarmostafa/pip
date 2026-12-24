@@ -1812,6 +1812,26 @@ def make_handler(
                 self._send_json(200, bridge.confirm(bool(body.get("allow", False))))
             elif self.path.startswith("/agent/resume"):
                 self._send_json(200, bridge.resume())
+            elif self.path.startswith("/shutdown"):
+                srv = self.server
+                self._send_json(200, {"ok": True})
+
+                def _graceful_shutdown() -> None:
+                    time.sleep(0.05)
+                    for fn in (
+                        runtime.stop_auto,
+                        runtime.cancel,
+                        runtime.tts.stop,
+                        bridge.stop,
+                        win32_ocr.shutdown_ocr,
+                        srv.shutdown,
+                    ):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_graceful_shutdown, name="sidecar-shutdown", daemon=True).start()
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
