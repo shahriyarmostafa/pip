@@ -691,6 +691,33 @@ def _try_instant_clause(
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "end"]), [])
         return "Done — scrolled to bottom."
+    if low_full in ("select all",):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "a"]), [])
+        return "Done — selected all."
+    if low_full in ("fullscreen", "full screen", "exit fullscreen", "exit full screen"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["f11"]), [])
+        return "Done — toggled fullscreen."
+    if low_full in ("zoom in",):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "="]), [])
+        return "Done — zoomed in."
+    if low_full in ("zoom out",):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "-"]), [])
+        return "Done — zoomed out."
+    if low_full in ("press enter", "hit enter", "enter"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["enter"]), [])
+        return "Done — pressed Enter."
+    if low_full in ("press escape", "hit escape", "escape"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["escape"]), [])
+        return "Done — pressed Escape."
+    if low_full in ("switch window", "next window", "alt tab"):
+        driver.execute(Action(type="hotkey", keys=["alt", "tab"]), [])
+        return "Done — switched window."
     m_click = _CLICK_LABEL_RE.match(text)
     if m_click:
         label = _strip_conversational_filler(m_click.group(1))
@@ -714,7 +741,7 @@ def _try_instant_clause(
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "z"]), [])
         return "Done — undone."
-    if low_full == "save":
+    if low_full in ("save",):
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "s"]), [])
         return "Done — saved."
@@ -819,6 +846,9 @@ def _is_chainable_clause(clause: str) -> bool:
             "mute", "unmute", "toggle mute", "volume up", "volume down",
             "show desktop", "go to desktop", "minimize all", "new tab", "close tab",
             "close window", "refresh", "reload", "go back", "scroll to top", "scroll to bottom",
+            "select all", "fullscreen", "full screen", "exit fullscreen", "exit full screen",
+            "zoom in", "zoom out", "press enter", "hit enter", "enter",
+            "press escape", "hit escape", "escape", "switch window", "next window", "alt tab",
         )
     ):
         return True

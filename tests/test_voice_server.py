@@ -399,3 +399,22 @@ def test_conversational_questions_route_to_chat_and_tab_commands_never_close_win
     assert reply_guard is not None
     # Must never emit close_window for tab phrasing!
     assert all(c.args[0].type != "close_window" for c in drv.execute.call_args_list)
+
+
+def test_try_instant_action_extra_fast_hotkeys() -> None:
+    drv = MagicMock()
+    expected = [
+        ("fullscreen", ["f11"]),
+        ("exit fullscreen", ["f11"]),
+        ("zoom in", ["ctrl", "="]),
+        ("zoom out", ["ctrl", "-"]),
+        ("select all", ["ctrl", "a"]),
+        ("press enter", ["enter"]),
+        ("press escape", ["escape"]),
+        ("switch window", ["alt", "tab"]),
+    ]
+    for phrase, keys in expected:
+        drv.reset_mock()
+        reply = try_instant_action(phrase, drv)
+        assert reply is not None, phrase
+        assert drv.execute.call_args.args[0].keys == keys, phrase
