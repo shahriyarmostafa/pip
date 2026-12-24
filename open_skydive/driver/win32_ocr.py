@@ -67,11 +67,12 @@ while ($true) {
     [Console]::Out.Flush()
     continue
   }
+  $fs = $null
   $stream = $null
   $bmp = $null
   try {
-    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
-    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $fs = [System.IO.File]::Open($imgPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
     $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
     $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
@@ -101,9 +102,19 @@ while ($true) {
   } finally {
     if ($null -ne $bmp) { try { $bmp.Dispose() } catch {} }
     if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
+    if ($null -ne $fs) { try { $fs.Dispose() } catch {} }
   }
 }
 """
+
+
+def _script_path() -> Path:
+    cache_dir = Path(__file__).resolve().parent.parent.parent / ".cache"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return cache_dir / "ocr_worker.ps1"
+    except OSError:
+        return Path(tempfile.gettempdir()) / "open_skydive_ocr_worker.ps1"
 
 
 def _frame_path() -> Path:
@@ -265,6 +276,8 @@ class _WinRTOcrWorker:
         self._reader: threading.Thread | None = None
         self._ready = False
         self._frame = _frame_path()
+        self._frame_idx = 0
+        self._script = _script_path()
 
     def _start_locked(self) -> bool:
         if sys.platform != "win32":
@@ -273,6 +286,11 @@ class _WinRTOcrWorker:
             return True
         self._stop_locked()
         self._out_q = queue.Queue()
+        try:
+            self._script.parent.mkdir(parents=True, exist_ok=True)
+            self._script.write_text(_POWERSHELL_WORKER_SCRIPT.strip() + "\n", encoding="utf-8")
+        except Exception:
+            return False
         kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
@@ -287,7 +305,16 @@ class _WinRTOcrWorker:
             kwargs["creationflags"] = create_no_window
         try:
             proc = subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-NoLogo", "-Command", "-"],
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-NoLogo",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(self._script),
+                ],
                 **kwargs,
             )
         except Exception:
@@ -308,9 +335,6 @@ class _WinRTOcrWorker:
         self._reader.start()
 
         try:
-            assert proc.stdin is not None
-            proc.stdin.write(_POWERSHELL_WORKER_SCRIPT.strip() + "\n")
-            proc.stdin.flush()
             ready_line = self._wait_line_locked(timeout=8.0)
             if ready_line == "READY":
                 self._ready = True
@@ -380,12 +404,15 @@ class _WinRTOcrWorker:
         if sys.platform != "win32" or rect.right <= rect.left or rect.bottom <= rect.top:
             return []
         img = win32_capture.capture_region_image(rect)
+        slot = self._frame_idx % 2
+        self._frame_idx += 1
+        frame_file = self._frame.with_name(f"{self._frame.stem}_{slot}{self._frame.suffix}")
         try:
-            self._frame.parent.mkdir(parents=True, exist_ok=True)
-            img.save(self._frame, format="BMP")
+            frame_file.parent.mkdir(parents=True, exist_ok=True)
+            img.save(frame_file, format="BMP")
         except Exception:
             return []
-        return self.recognize_file(self._frame, rect.left, rect.top)
+        return self.recognize_file(frame_file, rect.left, rect.top)
 
     def shutdown(self) -> None:
         with self._lock:
