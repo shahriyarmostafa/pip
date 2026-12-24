@@ -418,3 +418,17 @@ def test_try_instant_action_extra_fast_hotkeys() -> None:
         reply = try_instant_action(phrase, drv)
         assert reply is not None, phrase
         assert drv.execute.call_args.args[0].keys == keys, phrase
+
+
+def test_try_instant_action_handles_comma_chain_and_trailing_hesitation() -> None:
+    drv = MagicMock()
+    reply = try_instant_action("Okay, minimize Antigravity, open Microsoft Edge and uh", drv)
+    assert reply is not None
+    actions = [c.args[0] for c in drv.execute.call_args_list]
+    assert len(actions) == 2
+    assert (actions[0].type, actions[0].window_title) == ("minimize_window", "Antigravity")
+    assert (actions[1].type, actions[1].app) == ("open_app", "edge")
+
+    drv.reset_mock()
+    assert try_instant_action("open notepad and type hi", drv) is None
+    drv.execute.assert_not_called()

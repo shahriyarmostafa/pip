@@ -19,12 +19,10 @@ from open_skydive.privacy import AuditLogger
 _OLLAMA_PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "thought": {"type": "string"},
-        "speak": {"type": "string"},
-        "requires_confirm": {"type": "boolean"},
         "actions": {
             "type": "array",
             "minItems": 1,
+            "maxItems": 2,
             "items": {
                 "type": "object",
                 "properties": {
@@ -443,7 +441,13 @@ class OpenRouterClient:
                 "think": False,
                 "format": _OLLAMA_PLAN_SCHEMA,
                 "keep_alive": "15m",
-                "options": {"num_ctx": 2048, "num_predict": 180, "num_thread": 4, "temperature": 0.1},
+                "options": {
+                    "num_ctx": 2048,
+                    "num_predict": 200,
+                    "num_thread": 4,
+                    "temperature": 0.1,
+                    "repeat_penalty": 1.15,
+                },
             }
         ).encode("utf-8")
         req_bytes = len(body)

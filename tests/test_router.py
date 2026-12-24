@@ -356,7 +356,10 @@ def test_router_ollama_local_and_hybrid_fallback(tmp_path: Path):
     assert isinstance(calls[0][1]["format"], dict)
     assert calls[0][1]["format"]["type"] == "object"
     assert "actions" in calls[0][1]["format"]["required"]
+    assert calls[0][1]["format"]["properties"]["actions"]["maxItems"] == 2
+    assert "thought" not in calls[0][1]["format"]["properties"]
     assert calls[0][1]["options"]["temperature"] == 0.1
+    assert calls[0][1]["options"]["repeat_penalty"] == 1.15
 
     # Non-loopback Ollama URL is rejected
     cfg.ollama_base_url = "https://evil.example.com"

@@ -336,7 +336,7 @@ class WindowsDriver(PlatformDriver):
             )
         ):
             try:
-                budget = max(0, 28 - len(elements))
+                budget = max(0, 16 - len(elements))
                 if budget > 0:
                     seen_names = {el.name.strip().lower() for el in elements if el.name.strip()}
                     ocr_els = win32_ocr.extract_ocr_elements(

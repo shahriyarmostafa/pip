@@ -131,14 +131,14 @@ _LEADING_FILLER_RE = re.compile(
     re.IGNORECASE,
 )
 _TRAILING_FILLER_RE = re.compile(
-    r"(?:[,\s]+(?:okay|ok|please|thanks|thank\s+you|for\s+me|right\s+now|now))+[.!?]*$|[.!?]+$",
+    r"(?:[,\s]+(?:okay|ok|please|thanks|thank\s+you|for\s+me|right\s+now|now|uh+|um+|err+|hmm+|and|so|then))+[.!?,\s]*$|[.!?,\s]+$",
     re.IGNORECASE,
 )
 
 
 def _strip_conversational_filler(text: str) -> str:
     clean = (text or "").strip()
-    for _ in range(3):
+    for _ in range(4):
         prev = clean
         clean = _LEADING_FILLER_RE.sub("", clean).strip()
         clean = _TRAILING_FILLER_RE.sub("", clean).strip()
@@ -212,7 +212,10 @@ _VIDEO_MUTE_RE = re.compile(
     r"^(?:unmute|mute)(?:\s+(?:my|the|this))?\s+(?:reels?|video|shorts?|audio|sound|player|it|this)$",
     re.IGNORECASE,
 )
-_CHAIN_SPLIT_RE = re.compile(r"\s+(?:and\s+then|then|and|or)\s+", re.IGNORECASE)
+_CHAIN_SPLIT_RE = re.compile(
+    r"\s*(?:,\s*(?:and\s+then|then|and|or)\s+|,\s+|\s+(?:and\s+then|then|and|or)\s+)",
+    re.IGNORECASE,
+)
 _PRONOUNS = frozenset({"", "it", "that", "this", "window", "the window", "that window", "this window", "app"})
 _BROWSER_PROCESSES = frozenset(
     {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"}
