@@ -403,7 +403,8 @@ class OpenRouterClient:
                 "stream": False,
                 "think": False,
                 "format": "json",
-                "options": {"num_ctx": 8192, "num_predict": 512},
+                "keep_alive": "10m",
+                "options": {"num_ctx": 4096, "num_predict": 256, "num_thread": 3},
             }
         ).encode("utf-8")
         req_bytes = len(body)

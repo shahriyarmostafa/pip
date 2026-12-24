@@ -539,6 +539,14 @@ class AgentController:
                             self._emit({"type": "step", "message": last_feedback, "model": model_id})
                             break
 
+                if not plan.actions:
+                    msg = plan.speak or plan.thought or "Done"
+                    self._record_turn(clean_goal, msg)
+                    self.audit.record({"event": "task_done", "message": msg, "model": model_id, "calls": calls_used})
+                    self._set_state(HudState.DONE)
+                    self._emit({"type": "done", "message": msg, "model": model_id, "count": count, "limit": limit})
+                    return
+
                 if plan.done and not diverged:
                     msg = plan.speak or "Done"
                     self._record_turn(clean_goal, msg)
