@@ -454,6 +454,7 @@ export function useCompanion() {
           seq: number; text: string; level: number; error: string;
         };
         if (autoSeqRef.current < 0) autoSeqRef.current = st.seq;
+        if (st.seq < autoSeqRef.current) autoSeqRef.current = st.seq;
         if (!st.enabled && !st.error && performance.now() - lastAutoStartAt > 1500) {
           lastAutoStartAt = performance.now();
           fetch(`${VOICE_URL}/mic/auto/start`, { method: 'POST' }).catch(() => {});

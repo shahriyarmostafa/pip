@@ -35,6 +35,7 @@ _PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
     "antigravity": ("antigravity",),
     "anti gravity": ("antigravity",),
     "integriti": ("antigravity",),
+    "integravity": ("antigravity",),
     "integrity": ("antigravity",),
     "antigravity ide": ("antigravity",),
     "vscode": ("code", "visual studio code"),

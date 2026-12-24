@@ -432,3 +432,17 @@ def test_try_instant_action_handles_comma_chain_and_trailing_hesitation() -> Non
     drv.reset_mock()
     assert try_instant_action("open notepad and type hi", drv) is None
     drv.execute.assert_not_called()
+
+
+def test_try_instant_action_integravity_and_bare_site_chain_and_initial_seq() -> None:
+    drv = MagicMock()
+    reply = try_instant_action("Alright, minimize integravity, open Microsoft Edge and Instagram there.", drv)
+    assert reply is not None
+    actions = [c.args[0] for c in drv.execute.call_args_list]
+    assert len(actions) == 3
+    assert (actions[0].type, actions[0].window_title) == ("minimize_window", "Antigravity")
+    assert (actions[1].type, actions[1].app) == ("open_app", "edge")
+    assert (actions[2].type, actions[2].app) == ("open_app", "https://www.instagram.com")
+
+    rt = VoiceRuntime(stt=MagicMock(), initial_seq=1000)
+    assert rt.auto_status()["seq"] == 1000

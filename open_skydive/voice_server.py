@@ -125,13 +125,13 @@ def _open_uri_safe(uri: str, driver: Any) -> None:
 
 
 _LEADING_FILLER_RE = re.compile(
-    r"^(?:(?:okay|ok|so|hey|hi|hello|um|uh|well|please|now|just|"
+    r"^(?:(?:okay|ok|alright|all\s+right|so|hey|hi|hello|um|uh|well|please|now|just|"
     r"can\s+you|could\s+you|would\s+you|will\s+you|"
     r"i\s+want\s+you\s+to|i\s+need\s+you\s+to|go\s+ahead\s+and)[,\s]+)+",
     re.IGNORECASE,
 )
 _TRAILING_FILLER_RE = re.compile(
-    r"(?:[,\s]+(?:okay|ok|please|thanks|thank\s+you|for\s+me|right\s+now|now|uh+|um+|err+|hmm+|and|so|then))+[.!?,\s]*$|[.!?,\s]+$",
+    r"(?:[,\s]+(?:okay|ok|please|thanks|thank\s+you|for\s+me|right\s+now|now|there|uh+|um+|err+|hmm+|and|so|then))+[.!?,\s]*$|[.!?,\s]+$",
     re.IGNORECASE,
 )
 
@@ -243,7 +243,7 @@ _CMD_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _ANTIGRAVITY_FIX_RE = re.compile(
-    r"\b(?:integriti|integrity|anti[- ]?gravity|and\s+the\s+gravity)\b",
+    r"\b(?:integriti|integravity|integrity|anti[- ]?gravity|and\s+the\s+gravity)\b",
     re.IGNORECASE,
 )
 _UNMUTE_FIX_RE = re.compile(r"\b(?:un\s+mute|on\s+mute)\b", re.IGNORECASE)
@@ -875,24 +875,37 @@ def try_instant_action(goal: str, driver: Any, shield: Any = None) -> str | None
         return _try_instant_clause(chain_raw, driver, shield=shield)
     if _CHAIN_SPLIT_RE.search(chain_raw) and not _SPOTIFY_PLAY_RE.match(chain_raw) and not _YT_OPEN_AND_RE.match(chain_raw):
         parts = [p.strip() for p in _CHAIN_SPLIT_RE.split(chain_raw) if p.strip()]
-        if len(parts) >= 2 and all(_is_chainable_clause(p) for p in parts):
-            last_target = [""]
-            done_parts: list[str] = []
-            prev_opened = False
+        if len(parts) >= 2:
+            norm_parts: list[str] = []
+            saw_open = False
+            all_ok = True
             for p in parts:
                 p_clean = _normalize_transcript(_strip_conversational_filler(p))
-                if prev_opened and _CLICK_LABEL_RE.match(p_clean):
-                    time.sleep(1.2)
-                res = _try_instant_clause(p_clean, driver, last_target=last_target, shield=shield)
-                if res is None:
-                    done_parts = []
+                if saw_open and p_clean.lower() in _SAFE_SITES:
+                    p_clean = f"open {p_clean}"
+                if not _is_chainable_clause(p_clean):
+                    all_ok = False
                     break
-                prev_opened = bool(_OPEN_RE.match(p_clean))
-                short = re.sub(r"^Done\s*—\s*", "", res)
-                short = re.sub(r"\s*What would you like me to do next\?$", "", short).strip().rstrip(".")
-                done_parts.append(short)
-            if done_parts:
-                return "Done — " + ", ".join(done_parts) + "."
+                if _OPEN_RE.match(p_clean):
+                    saw_open = True
+                norm_parts.append(p_clean)
+            if all_ok:
+                last_target = [""]
+                done_parts: list[str] = []
+                prev_opened = False
+                for p_clean in norm_parts:
+                    if prev_opened and _CLICK_LABEL_RE.match(p_clean):
+                        time.sleep(1.2)
+                    res = _try_instant_clause(p_clean, driver, last_target=last_target, shield=shield)
+                    if res is None:
+                        done_parts = []
+                        break
+                    prev_opened = bool(_OPEN_RE.match(p_clean))
+                    short = re.sub(r"^Done\s*—\s*", "", res)
+                    short = re.sub(r"\s*What would you like me to do next\?$", "", short).strip().rstrip(".")
+                    done_parts.append(short)
+                if done_parts:
+                    return "Done — " + ", ".join(done_parts) + "."
 
     clauses = [part.strip() for part in re.split(r"[.?!;\n]+", raw) if part.strip()]
     candidates = [*reversed(clauses), raw] if len(clauses) > 1 else [raw]
@@ -1352,6 +1365,7 @@ class VoiceRuntime:
         silence_seconds: float = 0.95,
         speech_threshold: float = 0.010,
         max_seconds: float = 15.0,
+        initial_seq: int = 0,
     ) -> None:
         self.stt = stt
         self.tts = tts if tts is not None else _SpeechRunner()
@@ -1370,7 +1384,7 @@ class VoiceRuntime:
         self._auto_paused = False
         self._auto_hearing = False
         self._auto_transcribing = False
-        self._auto_seq = 0
+        self._auto_seq = int(initial_seq)
         self._auto_text = ""
         self._auto_error = ""
 
@@ -1573,9 +1587,24 @@ class VoiceRuntime:
                     should_resume = not self._auto_paused
                 else:
                     self._auto_seq += 1
+                    cur_seq = self._auto_seq
                     self._auto_text = text.strip()
                     self._auto_error = ""
                     should_resume = False
+
+                    def _watchdog(expected_seq: int = cur_seq) -> None:
+                        with self._lock:
+                            if not self._auto_enabled or self._auto_paused or self._auto_seq != expected_seq:
+                                return
+                        if hasattr(self.stt, "resume_auto_listen"):
+                            try:
+                                self.stt.resume_auto_listen()
+                            except Exception:
+                                pass
+
+                    timer = threading.Timer(3.0, _watchdog)
+                    timer.daemon = True
+                    timer.start()
             if should_resume and hasattr(self.stt, "resume_auto_listen"):
                 try:
                     self.stt.resume_auto_listen()
@@ -1808,7 +1837,7 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
         device_index=cfg.mic_device_index,
         gain=cfg.mic_gain,
     )
-    runtime = VoiceRuntime(stt=stt)
+    runtime = VoiceRuntime(stt=stt, initial_seq=int(time.time()))
     agent_bridge = AgentBridgeRuntime()
     server = create_server(runtime, host=host, port=port, agent_bridge=agent_bridge)
     print(f"Skydive sidecar listening on http://{host}:{port} (stt={stt.available()}, agent=True)", flush=True)
