@@ -177,3 +177,28 @@ def test_is_desktop_goal_classification() -> None:
     assert _is_desktop_goal("open Spotify and play music") is True
     assert _is_desktop_goal("why aren't you answering me?") is False
     assert _is_desktop_goal("explain gravity in one sentence") is False
+
+
+def test_agent_bridge_compact_step_labels_and_sse_stream() -> None:
+    fake_app = SimpleNamespace(config=AppConfig(llm_provider="ollama"), driver=MagicMock(), agent=MagicMock())
+    bridge = AgentBridgeRuntime(app_container=fake_app)
+    bridge._on_event({"type": "step", "action": "click"})
+    assert bridge.status()["steps"] == ["Clicking element"]
+    bridge._on_event({"type": "done", "message": "Done"})
+
+    stt = MagicMock()
+    stt.available.return_value = True
+    server = create_server(VoiceRuntime(stt=stt), host="127.0.0.1", port=0, agent_bridge=bridge)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/agent/stream") as resp:
+            assert resp.status == 200
+            assert "text/event-stream" in (resp.headers.get("Content-Type") or "")
+            body = resp.read().decode("utf-8")
+            assert '"done": true' in body
+            assert "Clicking element" in body
+    finally:
+        server.shutdown()
+        server.server_close()

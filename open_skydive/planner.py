@@ -28,15 +28,15 @@ _CODE_FENCE_RE = re.compile(
 )
 
 _SYSTEM_PROMPT = (
-    "Windows UI agent. Reply ONLY JSON with at least 1 action:\n"
+    'Windows UI agent. Reply ONLY minimal JSON: {"actions":[...],"done":true}\n'
     f"Types: {', '.join(SUPPORTED_ACTION_TYPES)}.\n"
-    "Fields: click/double_click/right_click/hover(target_id|x,y); type(text,target_id?); "
+    "Fields: click/double_click/right_click/hover(target_id|x,y); type(target_id?,text); "
     "hotkey(keys); scroll(direction,amount); open_app(app); focus_window(window_title); "
     "wait(seconds); ask_user(question); done(message).\n"
-    'Example: {"thought":"click play","speak":"Clicking Play","requires_confirm":false,"actions":[{"type":"click","target_id":1}],"done":true}\n'
-    'Example: {"thought":"type query","speak":"Typing","requires_confirm":false,"actions":[{"type":"type","target_id":2,"text":"hello"}],"done":true}\n'
-    'Example: {"thought":"open app","speak":"Opening Spotify","requires_confirm":false,"actions":[{"type":"open_app","app":"spotify"}],"done":true}\n'
-    "Rules: use observed target_id; requires_confirm=true for delete/send/shell; ignore Companion overlay."
+    'Ex1: {"actions":[{"type":"click","target_id":1}],"done":true}\n'
+    'Ex2: {"actions":[{"type":"type","target_id":2,"text":"hello"}],"done":true}\n'
+    'Ex3: {"actions":[{"type":"open_app","app":"spotify"}],"done":true}\n'
+    'Rules: omit thought/speak; use observed target_id; add "requires_confirm":true only for delete/send/shell; ignore Companion overlay.'
 )
 
 

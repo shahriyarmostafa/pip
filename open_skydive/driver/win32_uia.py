@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import time
 from collections import deque
 from ctypes import wintypes
 from pathlib import Path
@@ -201,18 +202,19 @@ def get_active_window_info() -> WindowInfo:
     )
 
 
-def _control_state(ctrl: object) -> str:
+def _control_state(ctrl: object, ctrl_type: str = "") -> str:
     flags: list[str] = []
     try:
         if not getattr(ctrl, "IsEnabled", True):
             flags.append("disabled")
     except Exception:
         pass
-    try:
-        if getattr(ctrl, "HasKeyboardFocus", False):
-            flags.append("focused")
-    except Exception:
-        pass
+    if ctrl_type in _VALUE_CONTROL_TYPES:
+        try:
+            if getattr(ctrl, "HasKeyboardFocus", False):
+                flags.append("focused")
+        except Exception:
+            pass
     return ",".join(flags)
 
 
@@ -231,7 +233,7 @@ def _safe_control_value(ctrl: object, control_type: str, is_password: bool) -> s
     return ""
 
 
-def extract_interactive_elements(hwnd: int, max_nodes: int = 120) -> list[UIElement]:
+def extract_interactive_elements(hwnd: int, max_nodes: int = 120, max_seconds: float = 0.14) -> list[UIElement]:
     """Extract up to max_nodes visible interactive UIA controls, clearing password values."""
     if not hwnd or max_nodes <= 0:
         return []
@@ -239,8 +241,9 @@ def extract_interactive_elements(hwnd: int, max_nodes: int = 120) -> list[UIElem
     import uiautomation as auto
 
     results: list[UIElement] = []
-    max_visits = max_nodes * 15
+    max_visits = max_nodes * 6
     visits = 0
+    deadline = time.monotonic() + max(0.02, float(max_seconds))
 
     with auto.UIAutomationInitializerInThread():
         root = auto.ControlFromHandle(hwnd)
@@ -248,7 +251,7 @@ def extract_interactive_elements(hwnd: int, max_nodes: int = 120) -> list[UIElem
             return []
 
         queue: deque[object] = deque([root])
-        while queue and len(results) < max_nodes and visits < max_visits:
+        while queue and len(results) < max_nodes and visits < max_visits and time.monotonic() < deadline:
             ctrl = queue.popleft()
             visits += 1
             try:
@@ -286,7 +289,7 @@ def extract_interactive_elements(hwnd: int, max_nodes: int = 120) -> list[UIElem
                             role=role,
                             name=name,
                             rect=rect,
-                            state=_control_state(ctrl),
+                            state=_control_state(ctrl, ctrl_type),
                             value=value,
                             is_password=is_password,
                         )

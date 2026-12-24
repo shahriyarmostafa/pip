@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 from open_skydive.config import load_config
 from open_skydive.driver.windows import prewarm_start_apps, resolve_start_app
@@ -412,6 +412,8 @@ class AgentBridgeRuntime:
     def __init__(self, app_container: Any = None) -> None:
         self._app = app_container
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._version = 0
         self._run_id = 0
         self._running = False
         self._state = "idle"
@@ -421,6 +423,60 @@ class AgentBridgeRuntime:
         self._done = False
         self._error = ""
         self._chat_cancel = threading.Event()
+        self._http: Any = None
+
+    def _bump_locked(self) -> None:
+        self._version += 1
+        self._cond.notify_all()
+
+    def _http_client(self) -> Any:
+        with self._lock:
+            if self._http is None and httpx is not None:
+                self._http = httpx.Client(timeout=httpx.Timeout(30.0, connect=2.0))
+            return self._http
+
+    def prewarm(self) -> None:
+        """Build app graph and warm local Ollama model with matching ctx/thread options."""
+        try:
+            app = self._ensure_app()
+            cfg = app.config
+            if getattr(cfg, "llm_provider", "ollama") in ("ollama", "hybrid") and httpx is not None:
+                base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
+                model = str(getattr(cfg, "ollama_model", "qwen2.5:1.5b") or "qwen2.5:1.5b").strip()
+                client = self._http_client()
+                if client is not None:
+                    client.post(
+                        f"{base}/api/chat",
+                        json={
+                            "model": model,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream": False,
+                            "think": False,
+                            "keep_alive": "15m",
+                            "options": {"num_ctx": 2048, "num_predict": 1, "num_thread": 4, "temperature": 0.1},
+                        },
+                        timeout=20.0,
+                    )
+        except Exception:
+            pass
+
+    def _status_locked(self) -> dict[str, Any]:
+        return {
+            "run_id": self._run_id,
+            "running": self._running,
+            "state": self._state,
+            "steps": list(self._steps),
+            "reply": self._reply,
+            "confirm": dict(self._confirm) if self._confirm is not None else None,
+            "done": self._done,
+            "error": self._error,
+        }
+
+    def wait_update(self, last_version: int, timeout: float = 15.0) -> tuple[int, dict[str, Any]]:
+        with self._cond:
+            if self._version == last_version:
+                self._cond.wait(timeout=timeout)
+            return self._version, self._status_locked()
 
     def _ensure_app(self) -> Any:
         if self._app is None:
@@ -443,17 +499,34 @@ class AgentBridgeRuntime:
             return "gemma4:e2b"
 
     def _on_event(self, evt: dict[str, Any]) -> None:
+        _ACTION_LABELS = {
+            "click": "Clicking element",
+            "double_click": "Double-clicking element",
+            "right_click": "Right-clicking element",
+            "hover": "Moving pointer",
+            "drag": "Dragging",
+            "type": "Typing text",
+            "hotkey": "Pressing shortcut",
+            "scroll": "Scrolling",
+            "open_app": "Opening app",
+            "focus_window": "Switching window",
+            "wait": "Waiting",
+        }
         etype = evt.get("type")
-        with self._lock:
+        with self._cond:
+            changed = False
             if etype == "state":
                 self._state = str(evt.get("state") or "idle")
+                changed = True
             elif etype == "step":
-                msg = str(evt.get("speak") or evt.get("message") or evt.get("action") or "").strip()
+                raw_action = str(evt.get("action") or "").strip()
+                msg = str(evt.get("speak") or evt.get("message") or _ACTION_LABELS.get(raw_action, raw_action)).strip()
                 if msg.lower().startswith("retrying after invalid json"):
                     return
                 if msg and (not self._steps or self._steps[-1] != msg):
                     self._steps.append(msg)
                     self._steps = self._steps[-12:]
+                    changed = True
             elif etype == "confirm":
                 self._confirm = {
                     "type": "confirm",
@@ -463,6 +536,7 @@ class AgentBridgeRuntime:
                     "actions": list(evt.get("actions") or []),
                 }
                 self._state = "confirm"
+                changed = True
             elif etype == "elevated":
                 self._confirm = {
                     "type": "elevated",
@@ -472,30 +546,37 @@ class AgentBridgeRuntime:
                     "actions": [],
                 }
                 self._state = "confirm"
+                changed = True
             elif etype == "blocked":
                 self._reply = str(evt.get("reason") or "Blocked on protected window.")
                 self._done = True
                 self._running = False
                 self._confirm = None
                 self._state = "blocked"
+                changed = True
             elif etype == "budget":
                 self._reply = str(evt.get("message") or "Daily free request limit reached.")
                 self._done = True
                 self._running = False
                 self._confirm = None
                 self._state = "blocked"
+                changed = True
             elif etype == "error":
                 self._error = str(evt.get("message") or "Something went wrong.")
                 self._done = True
                 self._running = False
                 self._confirm = None
                 self._state = "error"
+                changed = True
             elif etype == "done":
                 self._reply = str(evt.get("message") or "Done.")
                 self._done = True
                 self._running = False
                 self._confirm = None
                 self._state = "idle" if evt.get("aborted") else "done"
+                changed = True
+            if changed:
+                self._bump_locked()
 
     def run(self, goal: str) -> dict[str, Any]:
         clean = (goal or "").strip()
@@ -508,7 +589,7 @@ class AgentBridgeRuntime:
         except Exception as exc:
             instant = f"Couldn't launch that: {exc}"
         if instant is not None:
-            with self._lock:
+            with self._cond:
                 self._run_id += 1
                 rid = self._run_id
                 self._running = False
@@ -518,6 +599,7 @@ class AgentBridgeRuntime:
                 self._confirm = None
                 self._done = True
                 self._error = ""
+                self._bump_locked()
             return {"ok": True, "run_id": rid, "instant_reply": instant}
 
         if not _is_desktop_goal(clean) and httpx is not None:
@@ -526,7 +608,7 @@ class AgentBridgeRuntime:
                 self._chat_cancel.set()
                 cancel = threading.Event()
                 self._chat_cancel = cancel
-                with self._lock:
+                with self._cond:
                     self._run_id += 1
                     rid = self._run_id
                     self._running = True
@@ -536,6 +618,7 @@ class AgentBridgeRuntime:
                     self._confirm = None
                     self._done = False
                     self._error = ""
+                    self._bump_locked()
                 threading.Thread(
                     target=self._run_fast_chat,
                     args=(rid, clean, cancel, app.config),
@@ -544,7 +627,7 @@ class AgentBridgeRuntime:
                 ).start()
                 return {"ok": True, "run_id": rid, "instant_reply": None}
 
-        with self._lock:
+        with self._cond:
             self._run_id += 1
             rid = self._run_id
             self._running = True
@@ -554,6 +637,7 @@ class AgentBridgeRuntime:
             self._confirm = None
             self._done = False
             self._error = ""
+            self._bump_locked()
 
         app.agent.run_goal(clean)
         return {"ok": True, "run_id": rid, "instant_reply": None}
@@ -572,8 +656,11 @@ class AgentBridgeRuntime:
             "keep_alive": "15m",
             "options": {"num_ctx": 2048, "num_predict": 220, "num_thread": 4, "temperature": 0.4},
         }
+        client = self._http_client()
+        if client is None:
+            return
         try:
-            with httpx.stream("POST", f"{base}/api/chat", json=payload, timeout=httpx.Timeout(30.0, connect=2.0)) as resp:
+            with client.stream("POST", f"{base}/api/chat", json=payload) as resp:
                 resp.raise_for_status()
                 for line in resp.iter_lines():
                     if cancel.is_set():
@@ -583,58 +670,54 @@ class AgentBridgeRuntime:
                     chunk = json.loads(line)
                     tok = ((chunk.get("message") or {}).get("content")) or ""
                     if tok:
-                        with self._lock:
+                        with self._cond:
                             if self._run_id != rid:
                                 return
                             self._reply += str(tok)
+                            self._bump_locked()
                     if chunk.get("done"):
                         break
-            with self._lock:
+            with self._cond:
                 if self._run_id == rid:
                     self._running = False
                     self._done = True
                     self._state = "done"
                     if not self._reply.strip():
                         self._reply = "I'm here — how can I help?"
+                    self._bump_locked()
         except Exception as exc:
-            with self._lock:
+            with self._cond:
                 if self._run_id == rid and not cancel.is_set():
                     self._running = False
                     self._done = True
                     self._state = "error"
                     self._error = f"Local model error: {exc}"
+                    self._bump_locked()
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "run_id": self._run_id,
-                "running": self._running,
-                "state": self._state,
-                "steps": list(self._steps),
-                "reply": self._reply,
-                "confirm": dict(self._confirm) if self._confirm is not None else None,
-                "done": self._done,
-                "error": self._error,
-            }
+            return self._status_locked()
 
     def stop(self) -> dict[str, Any]:
         app = self._ensure_app()
         self._chat_cancel.set()
         app.agent.stop()
-        with self._lock:
+        with self._cond:
             self._running = False
             self._confirm = None
             self._done = True
             if not self._reply:
                 self._reply = "Stopped."
             self._state = "idle"
+            self._bump_locked()
         return {"ok": True}
 
     def confirm(self, allow: bool) -> dict[str, Any]:
         app = self._ensure_app()
-        with self._lock:
+        with self._cond:
             kind = (self._confirm or {}).get("type", "confirm")
             self._confirm = None
+            self._bump_locked()
         if allow:
             if kind == "elevated":
                 app.agent.resume_elevated()
@@ -647,8 +730,9 @@ class AgentBridgeRuntime:
 
     def resume(self) -> dict[str, Any]:
         app = self._ensure_app()
-        with self._lock:
+        with self._cond:
             self._confirm = None
+            self._bump_locked()
         app.agent.resume_elevated()
         return {"ok": True}
 
@@ -660,7 +744,7 @@ class VoiceRuntime:
         self,
         stt: OptionalVoiceSTT,
         tts: _SpeechRunner | None = None,
-        silence_seconds: float = 0.75,
+        silence_seconds: float = 0.55,
         speech_threshold: float = 0.018,
         max_seconds: float = 15.0,
     ) -> None:
@@ -833,14 +917,17 @@ def make_handler(
     class VoiceHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
@@ -873,6 +960,35 @@ def make_handler(
                 self._send_json(200, {"speaking": runtime.tts.speaking})
             elif self.path.startswith("/agent/status"):
                 self._send_json(200, bridge.status())
+            elif self.path.startswith("/agent/stream"):
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                try:
+                    target_rid = int((qs.get("run_id") or ["0"])[0])
+                except ValueError:
+                    target_rid = 0
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    ver, snap = bridge.wait_update(-1, timeout=0.01)
+                    self.wfile.write(f"data: {json.dumps(snap)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    if snap.get("done") and (not target_rid or snap.get("run_id") == target_rid):
+                        return
+                    while True:
+                        ver, snap = bridge.wait_update(ver, timeout=15.0)
+                        self.wfile.write(f"data: {json.dumps(snap)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        if snap.get("done") and (not target_rid or snap.get("run_id") == target_rid):
+                            return
+                        if target_rid and snap.get("run_id", 0) > target_rid:
+                            return
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -931,7 +1047,8 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
     agent_bridge = AgentBridgeRuntime()
     server = create_server(runtime, host=host, port=port, agent_bridge=agent_bridge)
     print(f"Skydive sidecar listening on http://{host}:{port} (stt={stt.available()}, agent=True)", flush=True)
-    # Pre-warm Whisper and Windows StartApps cache asynchronously for zero cold-start lag.
+    # Pre-warm app graph, Ollama model, Whisper, and Windows StartApps cache in parallel.
+    threading.Thread(target=agent_bridge.prewarm, name="agent-prewarm", daemon=True).start()
     if stt.available():
         threading.Thread(target=stt.prewarm, name="whisper-prewarm", daemon=True).start()
     prewarm_start_apps()

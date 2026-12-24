@@ -383,6 +383,7 @@ class OptionalVoiceSTT:
                     self._model_size,
                     device="cpu",
                     compute_type="int8",
+                    cpu_threads=4,
                 )
 
     def transcribe_audio(self, audio: Any, rec_rate: int) -> str:
@@ -404,6 +405,7 @@ class OptionalVoiceSTT:
                     self._model_size,
                     device="cpu",
                     compute_type="int8",
+                    cpu_threads=4,
                 )
             model = self._model
 
@@ -412,6 +414,7 @@ class OptionalVoiceSTT:
             "best_of": 1,
             "condition_on_previous_text": False,
             "vad_filter": False,
+            "without_timestamps": True,
         }
         if self._model_size.endswith(".en"):
             transcribe_kwargs["language"] = "en"
