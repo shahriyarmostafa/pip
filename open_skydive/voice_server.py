@@ -179,6 +179,8 @@ def _try_instant_clause(clause: str, driver: Any) -> str | None:
     if not text:
         return None
     low_full = text.lower()
+    if re.fullmatch(r"(?:open|launch|start|go\s+to|visit)", low_full):
+        return "What would you like me to open?"
 
     # Compound fast-path: Open Spotify and play music / song
     m_sp = _SPOTIFY_PLAY_RE.match(text)
@@ -744,8 +746,8 @@ class VoiceRuntime:
         self,
         stt: OptionalVoiceSTT,
         tts: _SpeechRunner | None = None,
-        silence_seconds: float = 0.55,
-        speech_threshold: float = 0.018,
+        silence_seconds: float = 0.95,
+        speech_threshold: float = 0.010,
         max_seconds: float = 15.0,
     ) -> None:
         self.stt = stt
@@ -825,14 +827,18 @@ class VoiceRuntime:
                     return
             now = time.monotonic()
             lvl = self.stt.current_level()
-            if lvl >= self._speech_threshold * 14.0:
-                if not heard_speech:
+            start_lvl = self._speech_threshold * 14.0
+            keep_lvl = start_lvl * 0.55
+            if not heard_speech:
+                if lvl >= start_lvl:
                     heard_speech = True
                     speech_started = now
+                    last_loud = now
+            elif lvl >= keep_lvl:
                 last_loud = now
             done_silence = (
                 heard_speech
-                and (now - speech_started) >= 0.30
+                and (now - speech_started) >= 0.35
                 and (now - last_loud) >= self._silence_seconds
             )
             done_timeout = (now - started) >= self._max_seconds

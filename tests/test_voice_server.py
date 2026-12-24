@@ -202,3 +202,13 @@ def test_agent_bridge_compact_step_labels_and_sse_stream() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_try_instant_action_handles_clipped_open_and_hello_youtube() -> None:
+    drv = MagicMock()
+    assert try_instant_action("Hello can you open?", drv) == "What would you like me to open?"
+    drv.execute.assert_not_called()
+
+    reply = try_instant_action("Hello, can you open YouTube?", drv)
+    assert reply is not None and "youtube" in reply.lower()
+    assert drv.execute.call_args[0][0].app == "https://www.youtube.com"

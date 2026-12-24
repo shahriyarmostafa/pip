@@ -499,6 +499,23 @@ class AgentController:
                         )
                         return
 
+                    if action.type == "open_app" and "companion-island" in (action.app or "").lower():
+                        question = "What would you like me to open?"
+                        self._record_turn(clean_goal, f"Asked user: {question}")
+                        self._set_state(HudState.IDLE)
+                        self._emit(
+                            {
+                                "type": "done",
+                                "message": question,
+                                "question": question,
+                                "ask_user": True,
+                                "model": model_id,
+                                "count": count,
+                                "limit": limit,
+                            }
+                        )
+                        return
+
                     self.driver.execute(action, obs.elements)
                     ran_action = True
                     executed_summary.append(action.type)
