@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -13,9 +14,10 @@ from typing import Any
 from urllib.parse import parse_qs, quote_plus, urlparse
 
 from open_skydive.config import load_config
-from open_skydive.driver import win32_uia
+from open_skydive.driver import win32_ocr, win32_uia
 from open_skydive.driver.windows import WindowsDriver, prewarm_start_apps, resolve_start_app
-from open_skydive.models import Action
+from open_skydive.guardrails import _RISKY_LABEL_RE
+from open_skydive.models import Action, Rect, WindowInfo
 from open_skydive.voice.stt import OptionalVoiceSTT
 
 try:
@@ -50,6 +52,10 @@ _SAFE_SITES: dict[str, str] = {
     "twitter": "https://x.com",
     "x": "https://x.com",
     "instagram": "https://www.instagram.com",
+    "instagram reels": "https://www.instagram.com/reels/",
+    "reels": "https://www.instagram.com/reels/",
+    "youtube shorts": "https://www.youtube.com/shorts/",
+    "shorts": "https://www.youtube.com/shorts/",
     "facebook": "https://www.facebook.com",
     "netflix": "https://www.netflix.com",
     "twitch": "https://www.twitch.tv",
@@ -177,8 +183,180 @@ def _focus_target_desktop(driver: Any) -> None:
 
 _MINIMIZE_RE = re.compile(r"^minimize(?:\s+the)?(?:\s+(.+))?$", re.IGNORECASE)
 _MAXIMIZE_RE = re.compile(r"^maximize(?:\s+the)?(?:\s+(.+))?$", re.IGNORECASE)
+_CLOSE_RE = re.compile(r"^close(?:\s+the)?\s+(.+)$", re.IGNORECASE)
+_CLICK_LABEL_RE = re.compile(
+    r"^(?:click|press|tap|hit|select|push)(?:\s+on)?(?:\s+the)?\s+(.+?)(?:\s+(?:button|icon|link|tab|option))?$",
+    re.IGNORECASE,
+)
+_IG_REELS_COMPOUND_RE = re.compile(
+    r"^(?:open|launch|go\s+to)\s+instagram\s+and\s+(?:press|click|tap|open|go\s+to)\s+reels?$",
+    re.IGNORECASE,
+)
+_YT_SHORTS_COMPOUND_RE = re.compile(
+    r"^(?:open|launch|go\s+to)\s+youtube\s+and\s+(?:press|click|tap|open|go\s+to)\s+shorts?$",
+    re.IGNORECASE,
+)
+_VIDEO_MUTE_RE = re.compile(
+    r"^(?:unmute|mute)(?:\s+(?:my|the|this))?\s+(?:reels?|video|shorts?|audio|sound|player|it|this)$",
+    re.IGNORECASE,
+)
 _CHAIN_SPLIT_RE = re.compile(r"\s+(?:and\s+then|then|and|or)\s+", re.IGNORECASE)
 _PRONOUNS = frozenset({"", "it", "that", "this", "window", "the window", "that window", "this window", "app"})
+_BROWSER_PROCESSES = frozenset(
+    {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"}
+)
+_SCROLL_DOWN_CMDS = frozenset(
+    {
+        "scroll", "scroll down", "scroll more", "keep scrolling", "scroll a bit",
+        "next", "next reel", "next reels", "next short", "next shorts", "next video", "swipe down",
+    }
+)
+_SCROLL_UP_CMDS = frozenset(
+    {
+        "scroll up", "scroll back", "previous", "previous reel", "prev reel",
+        "last reel", "previous short", "prev short", "previous video", "swipe up",
+    }
+)
+_SYSTEM_MUTE_CMDS = frozenset(
+    {
+        "mute pc", "mute system", "mute volume", "mute computer",
+        "unmute pc", "unmute system", "unmute volume", "toggle system mute",
+    }
+)
+_CMD_VERB_RE = re.compile(
+    r"\b(?:open|close|minimize|maximize|focus|switch|quit|hide|show)\b",
+    re.IGNORECASE,
+)
+_ANTIGRAVITY_FIX_RE = re.compile(
+    r"\b(?:integriti|integrity|anti[- ]?gravity|and\s+the\s+gravity)\b",
+    re.IGNORECASE,
+)
+_UNMUTE_FIX_RE = re.compile(r"\b(?:un\s+mute|on\s+mute)\b", re.IGNORECASE)
+_REELS_FIX_RE = re.compile(r"\b(?:reals|riels)\b", re.IGNORECASE)
+
+
+def _normalize_transcript(text: str) -> str:
+    """Repair common Whisper mishearings before display and command routing."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    out = re.sub(r"\s+", " ", raw)
+    # Bare "scrolls" / "scrolls." -> "scroll"
+    if re.fullmatch(r"scrolls[.!?]*", out, re.IGNORECASE):
+        return "scroll"
+    word_count = len(out.split())
+    if _CMD_VERB_RE.search(out) or word_count <= 3:
+        out = _ANTIGRAVITY_FIX_RE.sub("Antigravity", out)
+    if re.match(r"^(?:un\s+mute|on\s+mute)\b", out, re.IGNORECASE) or re.search(
+        r"\b(?:un\s+mute|on\s+mute)\b.*\b(?:reels?|video|shorts?|it|this|audio|sound)\b|"
+        r"\b(?:reels?|video|shorts?|audio|sound)\b.*\b(?:un\s+mute|on\s+mute)\b",
+        out,
+        re.IGNORECASE,
+    ):
+        out = _UNMUTE_FIX_RE.sub("unmute", out)
+    if re.search(
+        r"\b(?:instagram|unmute|mute|next|prev|previous|open|press|click|tap|scroll|my)\b",
+        out,
+        re.IGNORECASE,
+    ):
+        out = _REELS_FIX_RE.sub("reels", out)
+    return out
+
+
+def _top_desktop_window(driver: Any) -> WindowInfo | None:
+    if isinstance(driver, WindowsDriver) and sys.platform == "win32":
+        try:
+            win = win32_uia.get_top_desktop_window_info()
+            return win if (win and win.hwnd) else None
+        except Exception:
+            return None
+    return None
+
+
+def _is_browser_window(win: WindowInfo | None) -> bool:
+    if win is None or not win.process_name:
+        return False
+    return win.process_name.strip().lower() in _BROWSER_PROCESSES
+
+
+def _scroll_viewport_center(driver: Any, direction: str, amount: int = 6) -> None:
+    _focus_target_desktop(driver)
+    top = _top_desktop_window(driver)
+    if top is not None and top.rect.right > top.rect.left and top.rect.bottom > top.rect.top:
+        cx, cy = top.rect.center
+        cx = max(top.rect.left + 8, min(top.rect.right - 8, cx))
+        cy = max(top.rect.top + 8, min(top.rect.bottom - 8, cy))
+        driver.execute(Action(type="scroll", direction=direction, amount=amount, x=cx, y=cy), [])
+        return
+    driver.execute(Action(type="scroll", direction=direction, amount=amount), [])
+
+
+def _norm_label(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", " ", (text or "").lower())).strip()
+
+
+def _match_uia_element(elements: list[Any], label: str) -> tuple[str, Rect] | None:
+    q_norm = _norm_label(label)
+    if not q_norm or not elements:
+        return None
+    best_score = -1
+    best: tuple[str, Rect] | None = None
+    for el in elements:
+        name = (getattr(el, "name", "") or "").strip()
+        rect = getattr(el, "rect", None)
+        if not name or rect is None or rect.right <= rect.left or rect.bottom <= rect.top:
+            continue
+        n_norm = _norm_label(name)
+        if not n_norm:
+            continue
+        if n_norm == q_norm:
+            score = 115
+        elif q_norm in n_norm:
+            score = 85 - min(25, len(n_norm) - len(q_norm))
+        else:
+            ratio = difflib.SequenceMatcher(None, q_norm, n_norm).ratio()
+            score = int(ratio * 75) if ratio >= 0.80 else -1
+        if score > best_score:
+            best_score = score
+            best = (name, rect)
+    return best
+
+
+def _find_and_click_label(label: str, driver: Any, shield: Any = None) -> tuple[str, tuple[int, int]] | None:
+    if not isinstance(driver, WindowsDriver) or sys.platform != "win32":
+        return None
+    top = _top_desktop_window(driver)
+    if top is None or not top.hwnd:
+        return None
+    if shield is not None:
+        try:
+            if shield.is_window_blocked(top) is not None:
+                return None
+        except Exception:
+            return None
+    try:
+        win32_uia.focus_hwnd_reliable(top.hwnd)
+    except Exception:
+        pass
+    match: tuple[str, Rect] | None = None
+    try:
+        els = win32_uia.extract_interactive_elements(top.hwnd, max_nodes=40, max_seconds=0.10)
+        match = _match_uia_element(els, label)
+    except Exception:
+        match = None
+    if match is None and top.rect.right > top.rect.left and top.rect.bottom > top.rect.top:
+        try:
+            match = win32_ocr.find_text_in_window(top.rect, label)
+        except Exception:
+            match = None
+    if match is None:
+        return None
+    matched_name, rect = match
+    if _RISKY_LABEL_RE.search(matched_name):
+        return None
+    cx, cy = rect.center
+    driver.execute(Action(type="click", x=cx, y=cy), [])
+    return (matched_name, (cx, cy))
 
 
 def _resolve_pronoun_target(raw_target: str, last_target: list[str] | None) -> str | None:
@@ -191,13 +369,26 @@ def _resolve_pronoun_target(raw_target: str, last_target: list[str] | None) -> s
     return cleaned
 
 
-def _try_instant_clause(clause: str, driver: Any, last_target: list[str] | None = None) -> str | None:
-    text = _strip_conversational_filler(clause)
+def _try_instant_clause(
+    clause: str,
+    driver: Any,
+    last_target: list[str] | None = None,
+    shield: Any = None,
+) -> str | None:
+    text = _normalize_transcript(_strip_conversational_filler(clause))
     if not text:
         return None
     low_full = text.lower()
     if re.fullmatch(r"(?:open|launch|start|go\s+to|visit)", low_full):
         return "What would you like me to open?"
+
+    # Compound fast-path: Instagram Reels / YouTube Shorts
+    if _IG_REELS_COMPOUND_RE.match(text):
+        _open_uri_safe("https://www.instagram.com/reels/", driver)
+        return "Done — I opened Instagram Reels."
+    if _YT_SHORTS_COMPOUND_RE.match(text):
+        _open_uri_safe("https://www.youtube.com/shorts/", driver)
+        return "Done — I opened YouTube Shorts."
 
     # Compound fast-path: Open Spotify and play music / song
     m_sp = _SPOTIFY_PLAY_RE.match(text)
@@ -229,7 +420,15 @@ def _try_instant_clause(clause: str, driver: Any, last_target: list[str] | None 
     if low_full in ("previous song", "previous track", "last song", "prev track"):
         driver.execute(Action(type="hotkey", keys=["media_prev"]), [])
         return "Done — went back to the previous track."
-    if low_full in ("mute", "unmute", "toggle mute"):
+    if low_full in _SYSTEM_MUTE_CMDS:
+        driver.execute(Action(type="hotkey", keys=["volume_mute"]), [])
+        return "Done — toggled system mute."
+    if _VIDEO_MUTE_RE.match(text) or low_full in ("mute", "unmute", "toggle mute"):
+        explicit_video = bool(_VIDEO_MUTE_RE.match(text))
+        if explicit_video or _is_browser_window(_top_desktop_window(driver)):
+            _focus_target_desktop(driver)
+            driver.execute(Action(type="hotkey", keys=["m"]), [])
+            return "Done — unmuted." if low_full.startswith("unmute") else "Done — toggled video audio."
         driver.execute(Action(type="hotkey", keys=["volume_mute"]), [])
         return "Done — toggled mute."
     if low_full in ("volume up", "turn volume up", "louder", "increase volume"):
@@ -274,6 +473,17 @@ def _try_instant_clause(clause: str, driver: Any, last_target: list[str] | None 
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "w"]), [])
         return "Done — closed the tab."
+    if low_full in ("close window", "close this", "close this window"):
+        driver.execute(Action(type="close_window", window_title=None), [])
+        return "Done — closed the active window."
+    m_close = _CLOSE_RE.match(text)
+    if m_close:
+        raw_t = (m_close.group(1) or "").strip()
+        if not re.search(r"\b(?:and|then)\b", raw_t, re.IGNORECASE):
+            target = _resolve_pronoun_target(raw_t, last_target)
+            if target:
+                driver.execute(Action(type="close_window", window_title=target), [])
+                return f"Done — closed {target}."
     if low_full in ("refresh", "reload", "refresh page", "reload page"):
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "r"]), [])
@@ -282,14 +492,28 @@ def _try_instant_clause(clause: str, driver: Any, last_target: list[str] | None 
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["alt", "left"]), [])
         return "Done — went back."
-    if low_full in ("scroll down",):
-        _focus_target_desktop(driver)
-        driver.execute(Action(type="scroll", direction="down", amount=5), [])
+    if low_full in _SCROLL_DOWN_CMDS:
+        _scroll_viewport_center(driver, "down", amount=6)
         return "Done — scrolled down."
-    if low_full in ("scroll up",):
-        _focus_target_desktop(driver)
-        driver.execute(Action(type="scroll", direction="up", amount=5), [])
+    if low_full in _SCROLL_UP_CMDS:
+        _scroll_viewport_center(driver, "up", amount=6)
         return "Done — scrolled up."
+    if low_full in ("scroll to top", "go to top"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "home"]), [])
+        return "Done — scrolled to top."
+    if low_full in ("scroll to bottom", "go to bottom"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "end"]), [])
+        return "Done — scrolled to bottom."
+    m_click = _CLICK_LABEL_RE.match(text)
+    if m_click:
+        label = _strip_conversational_filler(m_click.group(1))
+        if label and not re.search(r"\b(?:and|then)\b", label, re.IGNORECASE):
+            clicked = _find_and_click_label(label, driver, shield=shield)
+            if clicked is not None:
+                return f"Done — clicked {clicked[0]}."
+            return None
     if low_full in ("take a screenshot", "screenshot"):
         driver.execute(Action(type="hotkey", keys=["win", "shift", "s"]), [])
         return "Done — screenshot snip opened."
@@ -383,45 +607,65 @@ def _try_instant_clause(clause: str, driver: Any, last_target: list[str] | None 
 
 
 def _is_chainable_clause(clause: str) -> bool:
-    text = _strip_conversational_filler(clause)
+    text = _normalize_transcript(_strip_conversational_filler(clause))
     if not text:
         return False
     low = text.lower()
     if low.startswith(("type ", "write ")):
         return False
-    if _MINIMIZE_RE.match(text) or _MAXIMIZE_RE.match(text) or _FOCUS_RE.match(text) or _OPEN_RE.match(text):
+    if (
+        _MINIMIZE_RE.match(text)
+        or _MAXIMIZE_RE.match(text)
+        or _CLOSE_RE.match(text)
+        or _FOCUS_RE.match(text)
+        or _OPEN_RE.match(text)
+        or _CLICK_LABEL_RE.match(text)
+        or _VIDEO_MUTE_RE.match(text)
+    ):
         return True
-    if low in (
-        "play music", "resume music", "pause", "pause music", "play pause", "resume",
-        "next song", "next track", "skip song", "skip track",
-        "previous song", "previous track", "last song", "prev track",
-        "mute", "unmute", "toggle mute", "volume up", "volume down",
-        "show desktop", "go to desktop", "minimize all", "new tab", "close tab",
-        "refresh", "reload", "go back", "scroll down", "scroll up",
+    if (
+        low in _SCROLL_DOWN_CMDS
+        or low in _SCROLL_UP_CMDS
+        or low in _SYSTEM_MUTE_CMDS
+        or low in (
+            "play music", "resume music", "pause", "pause music", "play pause", "resume",
+            "next song", "next track", "skip song", "skip track",
+            "previous song", "previous track", "last song", "prev track",
+            "mute", "unmute", "toggle mute", "volume up", "volume down",
+            "show desktop", "go to desktop", "minimize all", "new tab", "close tab",
+            "close window", "refresh", "reload", "go back", "scroll to top", "scroll to bottom",
+        )
     ):
         return True
     return False
 
 
-def try_instant_action(goal: str, driver: Any) -> str | None:
-    """Fast-path safe unambiguous desktop actions (apps, window min/max, chains, media) in <50ms."""
-    raw = (goal or "").strip()
+def try_instant_action(goal: str, driver: Any, shield: Any = None) -> str | None:
+    """Fast-path safe unambiguous desktop actions (apps, window min/max/close, OCR clicks, scroll, media)."""
+    raw = _normalize_transcript((goal or "").strip())
     if not raw or len(raw) > 240 or _SHELL_WORDS_RE.search(raw):
         return None
 
-    # Compound safe window/app/media chain (e.g. "minimize Antigravity and then open Edge or maximize that").
+    # Compound safe window/app/media/click chain (e.g. "minimize Antigravity and then open Edge or maximize that").
     # Never intercept "open notepad and type hi" (kept for AgentController).
     chain_raw = _strip_conversational_filler(raw)
+    if _IG_REELS_COMPOUND_RE.match(chain_raw) or _YT_SHORTS_COMPOUND_RE.match(chain_raw):
+        return _try_instant_clause(chain_raw, driver, shield=shield)
     if _CHAIN_SPLIT_RE.search(chain_raw) and not _SPOTIFY_PLAY_RE.match(chain_raw) and not _YT_OPEN_AND_RE.match(chain_raw):
         parts = [p.strip() for p in _CHAIN_SPLIT_RE.split(chain_raw) if p.strip()]
         if len(parts) >= 2 and all(_is_chainable_clause(p) for p in parts):
             last_target = [""]
             done_parts: list[str] = []
+            prev_opened = False
             for p in parts:
-                res = _try_instant_clause(p, driver, last_target=last_target)
+                p_clean = _normalize_transcript(_strip_conversational_filler(p))
+                if prev_opened and _CLICK_LABEL_RE.match(p_clean):
+                    time.sleep(1.2)
+                res = _try_instant_clause(p_clean, driver, last_target=last_target, shield=shield)
                 if res is None:
                     done_parts = []
                     break
+                prev_opened = bool(_OPEN_RE.match(p_clean))
                 short = re.sub(r"^Done\s*—\s*", "", res)
                 short = re.sub(r"\s*What would you like me to do next\?$", "", short).strip().rstrip(".")
                 done_parts.append(short)
@@ -431,7 +675,7 @@ def try_instant_action(goal: str, driver: Any) -> str | None:
     clauses = [part.strip() for part in re.split(r"[.?!;\n]+", raw) if part.strip()]
     candidates = [*reversed(clauses), raw] if len(clauses) > 1 else [raw]
     for candidate in candidates:
-        reply = _try_instant_clause(candidate, driver)
+        reply = _try_instant_clause(candidate, driver, shield=shield)
         if reply is not None:
             return reply
     return None
@@ -602,6 +846,7 @@ class AgentBridgeRuntime:
             "focus_window": "Switching window",
             "minimize_window": "Minimizing window",
             "maximize_window": "Maximizing window",
+            "close_window": "Closing window",
             "wait": "Waiting",
         }
         etype = evt.get("type")
@@ -678,13 +923,13 @@ class AgentBridgeRuntime:
                     pass
 
     def run(self, goal: str) -> dict[str, Any]:
-        clean = (goal or "").strip()
+        clean = _normalize_transcript((goal or "").strip())
         if not clean:
             return {"ok": False, "error": "Goal cannot be empty."}
         app = self._ensure_app()
-        # Instant safe fast-path for unambiguous app/site/search commands.
+        # Instant safe fast-path for unambiguous app/site/search/scroll/unmute/click commands.
         try:
-            instant = try_instant_action(clean, app.driver)
+            instant = try_instant_action(clean, app.driver, shield=getattr(app, "shield", None))
         except Exception as exc:
             instant = f"Couldn't launch that: {exc}"
         if instant is not None:
@@ -988,7 +1233,7 @@ class VoiceRuntime:
         text = ""
         err = ""
         try:
-            text = self.stt.stop_and_transcribe()
+            text = _normalize_transcript(self.stt.stop_and_transcribe())
         except Exception as exc:
             err = str(exc) or "Transcription failed."
 
@@ -1081,7 +1326,7 @@ class VoiceRuntime:
             text = ""
             err = ""
             try:
-                text = self.stt.transcribe_audio(audio, rec_rate)
+                text = _normalize_transcript(self.stt.transcribe_audio(audio, rec_rate))
             except Exception as exc:
                 err = str(exc) or "Transcription failed."
             with self._lock:
@@ -1107,8 +1352,8 @@ class VoiceRuntime:
         self.stt.start_auto_listen(
             on_speech_start=_on_speech_start,
             on_utterance=_on_utterance,
-            silence_seconds=0.90,
-            speech_threshold=0.012,
+            silence_seconds=0.62,
+            speech_threshold=0.011,
         )
 
     def start_auto(self) -> dict[str, Any]:
@@ -1334,10 +1579,11 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
     agent_bridge = AgentBridgeRuntime()
     server = create_server(runtime, host=host, port=port, agent_bridge=agent_bridge)
     print(f"Skydive sidecar listening on http://{host}:{port} (stt={stt.available()}, agent=True)", flush=True)
-    # Pre-warm app graph, Ollama model, Whisper, and Windows StartApps cache in parallel.
+    # Pre-warm app graph, Ollama model, Whisper, WinRT OCR, and Windows StartApps cache in parallel.
     threading.Thread(target=agent_bridge.prewarm, name="agent-prewarm", daemon=True).start()
     if stt.available():
         threading.Thread(target=stt.prewarm, name="whisper-prewarm", daemon=True).start()
+    win32_ocr.prewarm_ocr()
     prewarm_start_apps()
     try:
         server.serve_forever()

@@ -306,6 +306,7 @@ def test_find_desktop_window_process_name_zero_width_and_observe_skips_overlay()
         patch("open_skydive.driver.windows.win32_uia.get_active_window_info", return_value=comp),
         patch("open_skydive.driver.windows.win32_uia.get_top_desktop_window_info", return_value=edge),
         patch("open_skydive.driver.windows.win32_uia.extract_interactive_elements", return_value=[]) as mock_ext,
+        patch("open_skydive.driver.windows.win32_ocr.extract_ocr_elements", return_value=[]),
         patch("open_skydive.driver.windows.win32_uia.minimize_window") as mock_min,
         patch("open_skydive.driver.windows.win32_uia.maximize_window") as mock_max,
     ):
@@ -333,3 +334,32 @@ def test_agent_cursor_overlay_renders_black_pointer_and_ripple():
     overlay = TargetOverlay()
     overlay.fade_out(delay_s=0.0)
     overlay.close()
+
+
+def test_win32_ocr_find_text_match_prefers_standalone_and_supports_phrases():
+    from open_skydive.driver.win32_ocr import OcrWord, find_text_match, group_words_into_elements
+
+    words = [
+        OcrWord("Watch", Rect(200, 50, 250, 70), line=0),
+        OcrWord("reels", Rect(256, 50, 295, 70), line=0),
+        OcrWord("now", Rect(301, 50, 335, 70), line=0),
+        OcrWord("Reels", Rect(20, 220, 75, 244), line=1),
+        OcrWord("Sign", Rect(900, 20, 940, 40), line=2),
+        OcrWord("in", Rect(946, 20, 965, 40), line=2),
+    ]
+    hit = find_text_match(words, "reels")
+    assert hit == ("Reels", Rect(20, 220, 75, 244))
+
+    phrase = find_text_match(words, "sign in")
+    assert phrase == ("Sign in", Rect(900, 20, 965, 40))
+
+    fuzzy = find_text_match(words, "reals")
+    assert fuzzy == ("Reels", Rect(20, 220, 75, 244))
+
+    grouped = group_words_into_elements(
+        [
+            OcrWord("Home", Rect(10, 10, 50, 26), line=0),
+            OcrWord("Explore", Rect(160, 10, 220, 26), line=0),
+        ]
+    )
+    assert [g.name for g in grouped] == ["Home", "Explore"]

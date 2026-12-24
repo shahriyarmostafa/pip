@@ -18,6 +18,7 @@ SUPPORTED_ACTION_TYPES: tuple[str, ...] = (
     "focus_window",
     "minimize_window",
     "maximize_window",
+    "close_window",
     "wait",
     "ask_user",
     "done",

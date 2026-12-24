@@ -16,7 +16,7 @@ from pathlib import Path
 from collections.abc import Callable
 from ctypes import wintypes
 
-from open_skydive.driver import win32_capture, win32_input, win32_uia
+from open_skydive.driver import win32_capture, win32_input, win32_ocr, win32_uia
 from open_skydive.driver.base import PlatformDriver
 from open_skydive.models import Action, Observation, Rect, UIElement, WindowInfo
 
@@ -281,6 +281,20 @@ def _resolve_windows_app(raw: str) -> tuple[str | None, list[str] | None]:
     return None, parts
 
 
+_OCR_ENRICH_PROCESSES = frozenset(
+    {
+        "msedge.exe",
+        "chrome.exe",
+        "brave.exe",
+        "firefox.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "spotify.exe",
+        "discord.exe",
+    }
+)
+
+
 class WindowsDriver(PlatformDriver):
     """Concrete Windows driver using UI Automation, mss, and Win32 SendInput."""
 
@@ -311,6 +325,42 @@ class WindowsDriver(PlatformDriver):
         if win32_uia.is_overlay_window(window):
             window = win32_uia.get_top_desktop_window_info()
         elements = win32_uia.extract_interactive_elements(window.hwnd, max_nodes=max_nodes)
+        if (
+            sys.platform == "win32"
+            and isinstance(window.process_name, str)
+            and window.rect.right > window.rect.left
+            and window.rect.bottom > window.rect.top
+            and (
+                len(elements) <= 10
+                or window.process_name.strip().lower() in _OCR_ENRICH_PROCESSES
+            )
+        ):
+            try:
+                budget = max(0, 28 - len(elements))
+                if budget > 0:
+                    seen_names = {el.name.strip().lower() for el in elements if el.name.strip()}
+                    ocr_els = win32_ocr.extract_ocr_elements(
+                        window.rect,
+                        start_id=len(elements) + 1,
+                        max_items=budget,
+                    )
+                    for el in ocr_els:
+                        key = el.name.strip().lower()
+                        if key and key not in seen_names:
+                            seen_names.add(key)
+                            elements.append(
+                                UIElement(
+                                    id=len(elements) + 1,
+                                    role=el.role,
+                                    name=el.name,
+                                    rect=el.rect,
+                                    state=el.state,
+                                    value=el.value,
+                                    is_password=el.is_password,
+                                )
+                            )
+            except Exception:
+                pass
 
         image_jpeg: bytes | None = None
         image_size: tuple[int, int] | None = None
@@ -392,6 +442,9 @@ class WindowsDriver(PlatformDriver):
                 notches = -abs(amount)
             else:
                 raise ValueError(f"Unsupported scroll direction: {action.direction!r}")
+            if action.x is not None and action.y is not None:
+                self._notify_pointer(action.x, action.y)
+                win32_input.mouse_move(action.x, action.y)
             win32_input.mouse_scroll(notches)
         elif kind == "open_app":
             raw = (action.app or "").strip()
@@ -425,6 +478,8 @@ class WindowsDriver(PlatformDriver):
             win32_uia.minimize_window(action.window_title)
         elif kind == "maximize_window":
             win32_uia.maximize_window(action.window_title)
+        elif kind == "close_window":
+            win32_uia.close_window(action.window_title)
         elif kind == "wait":
             time.sleep(max(0.0, float(action.seconds or 0.0)))
         elif kind in ("ask_user", "done"):

@@ -10,6 +10,11 @@ import threading
 from typing import Any
 
 _INSTALL_HINT = "Optional voice dependencies not installed. Run: pip install -e .[voice]"
+_DEFAULT_INITIAL_PROMPT = (
+    "Windows desktop voice commands: Antigravity, Microsoft Edge, Chrome, YouTube, Instagram, Reels, "
+    "Shorts, Spotify, WhatsApp, Discord, Notepad, VS Code, CodeBlocks, minimize, maximize, close, "
+    "open, click, press, tap, scroll, unmute, mute, pause, play, next reel, volume up, volume down."
+)
 _UNSET = object()
 
 
@@ -34,11 +39,13 @@ class OptionalVoiceSTT:
         sample_rate: int = 16000,
         device_index: int | None = None,
         gain: float = 1.0,
+        initial_prompt: str | None = None,
     ) -> None:
         self._model_size = model_size
         self._sample_rate = sample_rate
         self._device_index = device_index
         self._gain = max(0.2, min(4.0, float(gain)))
+        self._initial_prompt = _DEFAULT_INITIAL_PROMPT if initial_prompt is None else initial_prompt
         self._record_rate: int = sample_rate
         self._level: float = 0.0
         self._monitor_level: float = 0.0
@@ -285,7 +292,7 @@ class OptionalVoiceSTT:
                 self._level = min(1.0, rms * 14.0)
 
             rate = max(1, rec_rate_box[0])
-            min_speech_frames = int(rate * 0.35)
+            min_speech_frames = int(rate * 0.22)
             max_silence_frames = int(rate * silence_seconds)
             max_utt_frames = int(rate * 14.0)
             preroll_max = max(3, int(round((rate * 0.30) / max(1, frames))))
@@ -306,7 +313,7 @@ class OptionalVoiceSTT:
 
             state["chunks"].append(chunk)
             state["speech_frames"] += frames
-            if rms < speech_threshold * 0.58:
+            if rms < speech_threshold * 0.55:
                 state["silence_frames"] += frames
             else:
                 state["silence_frames"] = 0
@@ -418,6 +425,8 @@ class OptionalVoiceSTT:
         }
         if self._model_size.endswith(".en"):
             transcribe_kwargs["language"] = "en"
+        if self._initial_prompt:
+            transcribe_kwargs["initial_prompt"] = self._initial_prompt
         segments, _info = model.transcribe(arr, **transcribe_kwargs)
         return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
 

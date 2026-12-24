@@ -504,3 +504,52 @@ def test_agent_falls_back_from_vision_to_text_pool_on_no_free_model(tmp_path):
     agent.run_goal_sync("say hello")
     assert [c["vision"] for c in router.calls] == [True, False]
     assert any(e["type"] == "done" and "Recovered via text" in e["message"] for e in events)
+
+
+def test_agent_does_not_abort_batch_after_window_switch_actions(tmp_path):
+    class SwitchingDriver(FakeDriver):
+        def __init__(self):
+            super().__init__()
+            self._tick = 0
+
+        def active_window_info(self):
+            self._tick += 1
+            return WindowInfo(self._tick, f"Win-{self._tick}", "msedge.exe", Rect(0, 0, 800, 600))
+
+        def execute(self, action, elements):
+            self.executed.append(action.type)
+
+    events = []
+    drv = SwitchingDriver()
+    router = FakeRouter(
+        [
+            '{"actions":[{"type":"minimize_window","window_title":"Antigravity"},{"type":"maximize_window","window_title":"Microsoft Edge"}],"done":true}'
+        ]
+    )
+    agent = _make_agent(tmp_path, drv, router, events)
+    agent.run_goal_sync("minimize Antigravity and maximize Microsoft Edge")
+    assert drv.executed == ["minimize_window", "maximize_window"]
+    assert len(router.calls) == 1
+    assert any(e["type"] == "done" for e in events)
+
+
+def test_optional_stt_transcribe_passes_initial_prompt(monkeypatch):
+    import numpy as np
+
+    captured = {}
+
+    class FakeSeg:
+        text = "close Antigravity"
+
+    class FakeModel:
+        def transcribe(self, arr, **kwargs):
+            captured.update(kwargs)
+            return [FakeSeg()], None
+
+    stt = OptionalVoiceSTT(model_size="base.en")
+    stt._model = FakeModel()
+    monkeypatch.setattr(stt, "_can_import", lambda: True)
+    audio = np.ones(16000, dtype=np.float32) * 0.1
+    assert stt.transcribe_audio(audio, 16000) == "close Antigravity"
+    assert "Antigravity" in captured.get("initial_prompt", "")
+    assert captured.get("language") == "en"

@@ -280,3 +280,91 @@ def test_try_instant_action_compound_minimize_open_maximize_chain() -> None:
     drv.reset_mock()
     assert try_instant_action("open notepad and type hi", drv) is None
     drv.execute.assert_not_called()
+
+
+def test_normalize_transcript_repairs_whisper_slips() -> None:
+    from open_skydive.voice_server import _normalize_transcript
+
+    assert _normalize_transcript("close Integrity") == "close Antigravity"
+    assert _normalize_transcript("minimize integriti.") == "minimize Antigravity."
+    assert _normalize_transcript("unmute my reals") == "unmute my reels"
+    assert _normalize_transcript("un mute reels") == "unmute reels"
+    assert _normalize_transcript("scrolls.") == "scroll"
+    # Non-command long sentence shouldn't replace unrelated "integrity".
+    assert "integrity" in _normalize_transcript("system integrity check failed on disk today for sure")
+
+
+def test_try_instant_action_scroll_unmute_reels_close_and_click() -> None:
+    from unittest.mock import patch
+
+    from open_skydive.driver.windows import WindowsDriver
+    from open_skydive.models import Rect, UIElement, WindowInfo
+
+    drv = MagicMock()
+    assert try_instant_action("scroll.", drv) is not None
+    assert drv.execute.call_args.args[0].type == "scroll"
+    assert drv.execute.call_args.args[0].direction == "down"
+
+    drv.reset_mock()
+    assert try_instant_action("next reel", drv) is not None
+    assert drv.execute.call_args.args[0].type == "scroll"
+    assert drv.execute.call_args.args[0].direction == "down"
+
+    drv.reset_mock()
+    assert try_instant_action("unmute my reels", drv) is not None
+    assert drv.execute.call_args.args[0].keys == ["m"]
+
+    drv.reset_mock()
+    assert try_instant_action("go to Instagram and press Reels", drv) is not None
+    assert drv.execute.call_args.args[0].app == "https://www.instagram.com/reels/"
+
+    drv.reset_mock()
+    assert try_instant_action("close Integrity", drv) is not None
+    assert drv.execute.call_args.args[0].type == "close_window"
+    assert drv.execute.call_args.args[0].window_title == "Antigravity"
+
+    # Non-browser bare "unmute" sends volume_mute.
+    drv.reset_mock()
+    edge = WindowInfo(10, "Instagram - Microsoft Edge", "msedge.exe", Rect(0, 0, 1200, 800))
+    notepad = WindowInfo(20, "notes.txt - Notepad", "notepad.exe", Rect(0, 0, 800, 600))
+    with patch("open_skydive.voice_server._top_desktop_window", return_value=notepad):
+        assert try_instant_action("unmute", drv) is not None
+        assert drv.execute.call_args.args[0].keys == ["volume_mute"]
+
+    # Browser bare "unmute" sends video toggle "m".
+    drv.reset_mock()
+    with patch("open_skydive.voice_server._top_desktop_window", return_value=edge):
+        assert try_instant_action("unmute", drv) is not None
+        assert drv.execute.call_args.args[0].keys == ["m"]
+
+    # "click Reels" matches UIA first, falls back to OCR, and defers risky "click Delete".
+    real_drv = WindowsDriver(init_dpi=False)
+    reels_el = UIElement(1, "Button", "Reels", Rect(40, 200, 120, 240))
+    delete_el = UIElement(2, "Button", "Delete post", Rect(40, 260, 160, 300))
+    with (
+        patch("open_skydive.voice_server.sys.platform", "win32"),
+        patch("open_skydive.voice_server._top_desktop_window", return_value=edge),
+        patch("open_skydive.voice_server.win32_uia.focus_hwnd_reliable", return_value=True),
+        patch("open_skydive.voice_server.win32_uia.extract_interactive_elements", return_value=[reels_el, delete_el]),
+        patch.object(real_drv, "execute") as mock_exec,
+    ):
+        reply = try_instant_action("click Reels", real_drv)
+        assert reply == "Done — clicked Reels."
+        assert mock_exec.call_args.args[0].type == "click"
+        assert (mock_exec.call_args.args[0].x, mock_exec.call_args.args[0].y) == (80, 220)
+
+        mock_exec.reset_mock()
+        assert try_instant_action("click Delete post", real_drv) is None
+        mock_exec.assert_not_called()
+
+    with (
+        patch("open_skydive.voice_server.sys.platform", "win32"),
+        patch("open_skydive.voice_server._top_desktop_window", return_value=edge),
+        patch("open_skydive.voice_server.win32_uia.focus_hwnd_reliable", return_value=True),
+        patch("open_skydive.voice_server.win32_uia.extract_interactive_elements", return_value=[]),
+        patch("open_skydive.voice_server.win32_ocr.find_text_in_window", return_value=("Reels", Rect(30, 300, 90, 330))),
+        patch.object(real_drv, "execute") as mock_exec,
+    ):
+        reply = try_instant_action("press Reels", real_drv)
+        assert reply == "Done — clicked Reels."
+        assert (mock_exec.call_args.args[0].x, mock_exec.call_args.args[0].y) == (60, 315)

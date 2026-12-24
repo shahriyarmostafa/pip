@@ -32,7 +32,7 @@ _SYSTEM_PROMPT = (
     f"Types: {', '.join(SUPPORTED_ACTION_TYPES)}.\n"
     "Fields: click/double_click/right_click/hover(target_id|x,y); type(target_id?,text); "
     "hotkey(keys); scroll(direction,amount); open_app(app); focus_window(window_title); "
-    "minimize_window(window_title?); maximize_window(window_title?); "
+    "minimize_window(window_title?); maximize_window(window_title?); close_window(window_title?); "
     "wait(seconds); ask_user(question); done(message).\n"
     'Ex1: {"actions":[{"type":"click","target_id":1}],"done":true}\n'
     'Ex2: {"actions":[{"type":"type","target_id":2,"text":"hello"}],"done":true}\n'

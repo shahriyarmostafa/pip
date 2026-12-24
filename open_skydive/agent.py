@@ -18,6 +18,11 @@ from open_skydive.voice.stt import OptionalVoiceSTT
 from open_skydive.voice.tts import OfflineTTS
 
 
+_EXPECTED_CHANGE_ACTIONS = frozenset(
+    {"open_app", "focus_window", "minimize_window", "maximize_window", "close_window", "wait"}
+)
+
+
 class AgentController:
     """Runs the OS-agnostic observe -> plan -> guardrail -> act loop on a background thread."""
 
@@ -462,7 +467,12 @@ class AgentController:
                 self._set_state(HudState.ACTING)
                 pre_hwnd = obs.window.hwnd
                 has_ui_actions = any(a.type not in ("done", "ask_user") for a in plan.actions)
-                baseline_hash = self.driver.region_hash(obs.window.rect) if has_ui_actions else obs.region_hash
+                single_done = len(plan.actions) == 1 and plan.done
+                baseline_hash = (
+                    self.driver.region_hash(obs.window.rect)
+                    if (has_ui_actions and not single_done)
+                    else ("" if single_done else obs.region_hash)
+                )
                 diverged = False
                 ran_action = False
                 count, limit = self._budget_snapshot()
@@ -543,25 +553,31 @@ class AgentController:
 
                     remaining_ui = any(a.type not in ("done", "ask_user") for a in plan.actions[idx + 1 :])
                     if remaining_ui:
-                        cur_win = self.driver.active_window_info()
-                        cur_hash = self.driver.region_hash(obs.window.rect)
-                        if cur_win.hwnd != pre_hwnd or (baseline_hash and cur_hash and cur_hash != baseline_hash):
-                            diverged = True
-                            last_feedback = (
-                                f"Batch aborted after step {idx + 1} ({action.type}): "
-                                "foreground window or screen content changed unexpectedly."
-                            )
-                            self.audit.record(
-                                {
-                                    "event": "batch_aborted_divergence",
-                                    "step": idx + 1,
-                                    "action": action.type,
-                                    "hwnd_changed": cur_win.hwnd != pre_hwnd,
-                                    "hash_changed": bool(baseline_hash and cur_hash and cur_hash != baseline_hash),
-                                }
-                            )
-                            self._emit({"type": "step", "message": last_feedback, "model": model_id})
-                            break
+                        if action.type in _EXPECTED_CHANGE_ACTIONS:
+                            if action.type == "open_app":
+                                time.sleep(0.15)
+                            pre_hwnd = self.driver.active_window_info().hwnd
+                            baseline_hash = self.driver.region_hash(obs.window.rect)
+                        else:
+                            cur_win = self.driver.active_window_info()
+                            cur_hash = self.driver.region_hash(obs.window.rect)
+                            if cur_win.hwnd != pre_hwnd or (baseline_hash and cur_hash and cur_hash != baseline_hash):
+                                diverged = True
+                                last_feedback = (
+                                    f"Batch aborted after step {idx + 1} ({action.type}): "
+                                    "foreground window or screen content changed unexpectedly."
+                                )
+                                self.audit.record(
+                                    {
+                                        "event": "batch_aborted_divergence",
+                                        "step": idx + 1,
+                                        "action": action.type,
+                                        "hwnd_changed": cur_win.hwnd != pre_hwnd,
+                                        "hash_changed": bool(baseline_hash and cur_hash and cur_hash != baseline_hash),
+                                    }
+                                )
+                                self._emit({"type": "step", "message": last_feedback, "model": model_id})
+                                break
 
                 if not plan.actions:
                     msg = plan.speak or plan.thought or "Done"

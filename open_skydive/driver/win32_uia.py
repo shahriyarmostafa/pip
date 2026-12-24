@@ -19,6 +19,7 @@ ERROR_ACCESS_DENIED = 5
 SW_MAXIMIZE = 3
 SW_MINIMIZE = 6
 SW_RESTORE = 9
+WM_CLOSE = 0x0010
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x80
 
@@ -34,6 +35,7 @@ _PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
     "antigravity": ("antigravity",),
     "anti gravity": ("antigravity",),
     "integriti": ("antigravity",),
+    "integrity": ("antigravity",),
     "antigravity ide": ("antigravity",),
     "vscode": ("code", "visual studio code"),
     "vs code": ("code", "visual studio code"),
@@ -125,6 +127,8 @@ def _user32() -> ctypes.WinDLL:
     lib.SetForegroundWindow.restype = wintypes.BOOL
     lib.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
     lib.AttachThreadInput.restype = wintypes.BOOL
+    lib.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    lib.PostMessageW.restype = wintypes.BOOL
     return lib
 
 
@@ -528,6 +532,19 @@ def maximize_window(query: str | None = None) -> WindowInfo | None:
     user32 = _user32()
     user32.ShowWindow(target.hwnd, SW_MAXIMIZE)
     focus_hwnd_reliable(target.hwnd)
+    return target
+
+
+def close_window(query: str | None = None) -> WindowInfo | None:
+    """Politely close the matched desktop window via WM_CLOSE (prompts to save unsaved work)."""
+    q = _norm_win_text(query or "")
+    target = get_top_desktop_window_info() if q in ("", "this", "window", "current", "it", "that") else find_desktop_window(q)
+    if target is None or not target.hwnd or is_overlay_window(target):
+        return None
+    if (target.process_name or "").strip().lower() == "explorer.exe" and _norm_win_text(target.title) in ("", "program manager"):
+        return None
+    user32 = _user32()
+    user32.PostMessageW(target.hwnd, WM_CLOSE, 0, 0)
     return target
 
 
