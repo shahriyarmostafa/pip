@@ -13,7 +13,8 @@ from typing import Any
 from urllib.parse import parse_qs, quote_plus, urlparse
 
 from open_skydive.config import load_config
-from open_skydive.driver.windows import prewarm_start_apps, resolve_start_app
+from open_skydive.driver import win32_uia
+from open_skydive.driver.windows import WindowsDriver, prewarm_start_apps, resolve_start_app
 from open_skydive.models import Action
 from open_skydive.voice.stt import OptionalVoiceSTT
 
@@ -174,7 +175,23 @@ def _focus_target_desktop(driver: Any) -> None:
             pass
 
 
-def _try_instant_clause(clause: str, driver: Any) -> str | None:
+_MINIMIZE_RE = re.compile(r"^minimize(?:\s+the)?(?:\s+(.+))?$", re.IGNORECASE)
+_MAXIMIZE_RE = re.compile(r"^maximize(?:\s+the)?(?:\s+(.+))?$", re.IGNORECASE)
+_CHAIN_SPLIT_RE = re.compile(r"\s+(?:and\s+then|then|and|or)\s+", re.IGNORECASE)
+_PRONOUNS = frozenset({"", "it", "that", "this", "window", "the window", "that window", "this window", "app"})
+
+
+def _resolve_pronoun_target(raw_target: str, last_target: list[str] | None) -> str | None:
+    cleaned = _strip_conversational_filler(raw_target or "")
+    low = cleaned.lower()
+    if low in _PRONOUNS:
+        return last_target[0] if (last_target and last_target[0]) else None
+    if last_target is not None:
+        last_target[0] = cleaned
+    return cleaned
+
+
+def _try_instant_clause(clause: str, driver: Any, last_target: list[str] | None = None) -> str | None:
     text = _strip_conversational_filler(clause)
     if not text:
         return None
@@ -225,17 +242,30 @@ def _try_instant_clause(clause: str, driver: Any) -> str | None:
         return "Done — turned the volume down."
 
     # Desktop / browser / window instant controls
+    m_min = _MINIMIZE_RE.match(text)
+    if m_min:
+        raw_t = (m_min.group(1) or "").strip()
+        if not re.search(r"\b(?:and|then)\b", raw_t, re.IGNORECASE):
+            target = _resolve_pronoun_target(raw_t, last_target)
+            if low_full == "minimize all":
+                driver.execute(Action(type="hotkey", keys=["win", "d"]), [])
+                return "Done — showing desktop."
+            driver.execute(Action(type="minimize_window", window_title=target), [])
+            label = target or "active window"
+            return f"Done — minimized {label}."
+
+    m_max = _MAXIMIZE_RE.match(text)
+    if m_max:
+        raw_t = (m_max.group(1) or "").strip()
+        if not re.search(r"\b(?:and|then)\b", raw_t, re.IGNORECASE):
+            target = _resolve_pronoun_target(raw_t, last_target)
+            driver.execute(Action(type="maximize_window", window_title=target), [])
+            label = target or "active window"
+            return f"Done — maximized {label}."
+
     if low_full in ("show desktop", "go to desktop", "minimize all"):
         driver.execute(Action(type="hotkey", keys=["win", "d"]), [])
         return "Done — showing desktop."
-    if low_full in ("maximize", "maximize window"):
-        _focus_target_desktop(driver)
-        driver.execute(Action(type="hotkey", keys=["win", "up"]), [])
-        return "Done — maximized window."
-    if low_full in ("minimize", "minimize window"):
-        _focus_target_desktop(driver)
-        driver.execute(Action(type="hotkey", keys=["win", "down"]), [])
-        return "Done — minimized window."
     if low_full in ("new tab", "open new tab"):
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "t"]), [])
@@ -317,28 +347,86 @@ def _try_instant_clause(clause: str, driver: Any) -> str | None:
             return None
         low = target.lower()
         if low in _SAFE_APPS:
+            if last_target is not None:
+                last_target[0] = target
+            if isinstance(driver, WindowsDriver) and sys.platform == "win32":
+                existing = win32_uia.find_desktop_window(target)
+                if existing is not None:
+                    win32_uia.focus_hwnd_reliable(existing.hwnd)
+                    return f"Done — brought {target} to the front."
             driver.execute(Action(type="open_app", app=_SAFE_APPS[low]), [])
             return f"Done — I just opened {target}. What would you like me to do next?"
         if low in _SAFE_SITES:
+            if last_target is not None:
+                last_target[0] = target
             _open_uri_safe(_SAFE_SITES[low], driver)
             return f"Done — I just opened {target}. What would you like me to do next?"
         if _DOMAIN_RE.match(target):
+            if last_target is not None:
+                last_target[0] = target
             url = target if target.lower().startswith(("http://", "https://")) else f"https://{target}"
             _open_uri_safe(url, driver)
             return f"Done — I just opened {target}. What would you like me to do next?"
         hit = resolve_start_app(target)
         if hit is not None:
+            if last_target is not None:
+                last_target[0] = hit[0]
+            if isinstance(driver, WindowsDriver) and sys.platform == "win32":
+                existing = win32_uia.find_desktop_window(hit[0])
+                if existing is not None:
+                    win32_uia.focus_hwnd_reliable(existing.hwnd)
+                    return f"Done — brought {hit[0]} to the front."
             driver.execute(Action(type="open_app", app=target), [])
             return f"Done — I just opened {hit[0]}. What would you like me to do next?"
 
     return None
 
 
+def _is_chainable_clause(clause: str) -> bool:
+    text = _strip_conversational_filler(clause)
+    if not text:
+        return False
+    low = text.lower()
+    if low.startswith(("type ", "write ")):
+        return False
+    if _MINIMIZE_RE.match(text) or _MAXIMIZE_RE.match(text) or _FOCUS_RE.match(text) or _OPEN_RE.match(text):
+        return True
+    if low in (
+        "play music", "resume music", "pause", "pause music", "play pause", "resume",
+        "next song", "next track", "skip song", "skip track",
+        "previous song", "previous track", "last song", "prev track",
+        "mute", "unmute", "toggle mute", "volume up", "volume down",
+        "show desktop", "go to desktop", "minimize all", "new tab", "close tab",
+        "refresh", "reload", "go back", "scroll down", "scroll up",
+    ):
+        return True
+    return False
+
+
 def try_instant_action(goal: str, driver: Any) -> str | None:
-    """Fast-path safe unambiguous desktop actions (apps, known websites, web search) in <50ms."""
+    """Fast-path safe unambiguous desktop actions (apps, window min/max, chains, media) in <50ms."""
     raw = (goal or "").strip()
     if not raw or len(raw) > 240 or _SHELL_WORDS_RE.search(raw):
         return None
+
+    # Compound safe window/app/media chain (e.g. "minimize Antigravity and then open Edge or maximize that").
+    # Never intercept "open notepad and type hi" (kept for AgentController).
+    chain_raw = _strip_conversational_filler(raw)
+    if _CHAIN_SPLIT_RE.search(chain_raw) and not _SPOTIFY_PLAY_RE.match(chain_raw) and not _YT_OPEN_AND_RE.match(chain_raw):
+        parts = [p.strip() for p in _CHAIN_SPLIT_RE.split(chain_raw) if p.strip()]
+        if len(parts) >= 2 and all(_is_chainable_clause(p) for p in parts):
+            last_target = [""]
+            done_parts: list[str] = []
+            for p in parts:
+                res = _try_instant_clause(p, driver, last_target=last_target)
+                if res is None:
+                    done_parts = []
+                    break
+                short = re.sub(r"^Done\s*—\s*", "", res)
+                short = re.sub(r"\s*What would you like me to do next\?$", "", short).strip().rstrip(".")
+                done_parts.append(short)
+            if done_parts:
+                return "Done — " + ", ".join(done_parts) + "."
 
     clauses = [part.strip() for part in re.split(r"[.?!;\n]+", raw) if part.strip()]
     candidates = [*reversed(clauses), raw] if len(clauses) > 1 else [raw]
@@ -512,6 +600,8 @@ class AgentBridgeRuntime:
             "scroll": "Scrolling",
             "open_app": "Opening app",
             "focus_window": "Switching window",
+            "minimize_window": "Minimizing window",
+            "maximize_window": "Maximizing window",
             "wait": "Waiting",
         }
         etype = evt.get("type")

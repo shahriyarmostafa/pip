@@ -308,6 +308,8 @@ class WindowsDriver(PlatformDriver):
         jpeg_quality: int = 70,
     ) -> Observation:
         window = win32_uia.get_active_window_info()
+        if win32_uia.is_overlay_window(window):
+            window = win32_uia.get_top_desktop_window_info()
         elements = win32_uia.extract_interactive_elements(window.hwnd, max_nodes=max_nodes)
 
         image_jpeg: bytes | None = None
@@ -417,6 +419,10 @@ class WindowsDriver(PlatformDriver):
             if not title:
                 raise ValueError("focus_window action requires non-empty window_title")
             win32_uia.focus_window_by_title(title)
+        elif kind == "minimize_window":
+            win32_uia.minimize_window(action.window_title)
+        elif kind == "maximize_window":
+            win32_uia.maximize_window(action.window_title)
         elif kind == "wait":
             time.sleep(max(0.0, float(action.seconds or 0.0)))
         elif kind in ("ask_user", "done"):
@@ -434,49 +440,16 @@ class WindowsDriver(PlatformDriver):
         return win32_input.is_corner_failsafe()
 
     def focus_hwnd(self, hwnd: int) -> bool:
-        if not hwnd or hwnd <= 0:
-            return False
-        try:
-            user32 = win32_uia._user32()
-            return bool(user32.SetForegroundWindow(wintypes.HWND(hwnd)))
-        except Exception:
-            return False
+        return win32_uia.focus_hwnd_reliable(hwnd)
 
     def focus_last_desktop_window(self) -> bool:
         """Focus the top-most visible user window, skipping Companion / Open Skydive overlays."""
         if sys.platform != "win32":
             return False
         try:
-            import ctypes
-
-            user32 = ctypes.windll.user32
-            target: list[int] = []
-            cb_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-
-            def _enum_cb(hwnd: int, _lp: int) -> bool:
-                if not user32.IsWindowVisible(hwnd):
-                    return True
-                ex = user32.GetWindowLongW(hwnd, -20)
-                if ex & 0x80:  # WS_EX_TOOLWINDOW
-                    return True
-                buf = ctypes.create_unicode_buffer(256)
-                user32.GetWindowTextW(hwnd, buf, 256)
-                title = (buf.value or "").strip()
-                if not title:
-                    return True
-                low = title.lower()
-                if low in ("companion", "companion caption", "program manager") or "open skydive" in low:
-                    return True
-                rect = wintypes.RECT()
-                user32.GetWindowRect(hwnd, ctypes.byref(rect))
-                if (rect.right - rect.left) < 120 or (rect.bottom - rect.top) < 80:
-                    return True
-                target.append(int(hwnd))
-                return False
-
-            user32.EnumWindows(cb_type(_enum_cb), 0)
-            if target:
-                return bool(user32.SetForegroundWindow(wintypes.HWND(target[0])))
+            top = win32_uia.get_top_desktop_window_info()
+            if top.hwnd and not win32_uia.is_overlay_window(top):
+                return win32_uia.focus_hwnd_reliable(top.hwnd)
         except Exception:
             return False
         return False

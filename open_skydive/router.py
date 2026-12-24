@@ -443,7 +443,7 @@ class OpenRouterClient:
                 "think": False,
                 "format": _OLLAMA_PLAN_SCHEMA,
                 "keep_alive": "15m",
-                "options": {"num_ctx": 2048, "num_predict": 96, "num_thread": 4, "temperature": 0.1},
+                "options": {"num_ctx": 2048, "num_predict": 180, "num_thread": 4, "temperature": 0.1},
             }
         ).encode("utf-8")
         req_bytes = len(body)

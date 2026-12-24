@@ -264,3 +264,19 @@ def test_auto_hands_free_endpoints_and_noise_filter() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_try_instant_action_compound_minimize_open_maximize_chain() -> None:
+    drv = MagicMock()
+    reply = try_instant_action("minimize Antigravity and then open Microsoft Edge or maximize that", drv)
+    assert reply is not None
+    actions = [call.args[0] for call in drv.execute.call_args_list]
+    assert len(actions) == 3
+    assert (actions[0].type, actions[0].window_title) == ("minimize_window", "Antigravity")
+    assert (actions[1].type, actions[1].app) == ("open_app", "edge")
+    assert (actions[2].type, actions[2].window_title) == ("maximize_window", "Microsoft Edge")
+
+    # Compound with "type" still delegates to AgentController.
+    drv.reset_mock()
+    assert try_instant_action("open notepad and type hi", drv) is None
+    drv.execute.assert_not_called()

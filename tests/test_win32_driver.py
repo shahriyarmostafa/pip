@@ -286,3 +286,33 @@ def test_resolve_start_app_exact_fuzzy_and_launch_spec(tmp_path):
             ["explorer.exe", r"shell:AppsFolder\open.spotify.com-D55111A4_nwqr74yvdh6rj!App"],
             shell=False,
         )
+
+
+def test_find_desktop_window_process_name_zero_width_and_observe_skips_overlay():
+    from open_skydive.models import WindowInfo
+
+    ag = WindowInfo(101, "Skydiving Simulation Idea...", "Antigravity.exe", Rect(0, 0, 1920, 1080))
+    edge = WindowInfo(202, "(1) YouTube - Microsoft\u200b Edge", "msedge.exe", Rect(0, 0, 1920, 1080))
+    comp = WindowInfo(303, "Companion", "companion-island.exe", Rect(528, 0, 1008, 640))
+
+    assert win32_uia.is_overlay_window(comp) is True
+    assert win32_uia.is_overlay_window(ag) is False
+    assert win32_uia.find_desktop_window("Antigravity", windows=[ag, edge]) == ag
+    assert win32_uia.find_desktop_window("Integriti", windows=[ag, edge]) == ag
+    assert win32_uia.find_desktop_window("Microsoft Edge", windows=[ag, edge]) == edge
+
+    driver = WindowsDriver(init_dpi=False)
+    with (
+        patch("open_skydive.driver.windows.win32_uia.get_active_window_info", return_value=comp),
+        patch("open_skydive.driver.windows.win32_uia.get_top_desktop_window_info", return_value=edge),
+        patch("open_skydive.driver.windows.win32_uia.extract_interactive_elements", return_value=[]) as mock_ext,
+        patch("open_skydive.driver.windows.win32_uia.minimize_window") as mock_min,
+        patch("open_skydive.driver.windows.win32_uia.maximize_window") as mock_max,
+    ):
+        obs = driver.observe(include_screenshot=False)
+        assert obs.window == edge
+        mock_ext.assert_called_once_with(202, max_nodes=120)
+        driver.execute(Action(type="minimize_window", window_title="Antigravity"), [])
+        driver.execute(Action(type="maximize_window", window_title="Microsoft Edge"), [])
+        mock_min.assert_called_once_with("Antigravity")
+        mock_max.assert_called_once_with("Microsoft Edge")

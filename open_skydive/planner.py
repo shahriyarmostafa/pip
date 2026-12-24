@@ -32,6 +32,7 @@ _SYSTEM_PROMPT = (
     f"Types: {', '.join(SUPPORTED_ACTION_TYPES)}.\n"
     "Fields: click/double_click/right_click/hover(target_id|x,y); type(target_id?,text); "
     "hotkey(keys); scroll(direction,amount); open_app(app); focus_window(window_title); "
+    "minimize_window(window_title?); maximize_window(window_title?); "
     "wait(seconds); ask_user(question); done(message).\n"
     'Ex1: {"actions":[{"type":"click","target_id":1}],"done":true}\n'
     'Ex2: {"actions":[{"type":"type","target_id":2,"text":"hello"}],"done":true}\n'
@@ -135,6 +136,21 @@ def build_messages(
     ]
     if last_feedback:
         sections.append(f"Last feedback: {shield.redact_text(last_feedback)}")
+    try:
+        import sys
+
+        if sys.platform == "win32":
+            from open_skydive.driver import win32_uia
+
+            wins = win32_uia.list_desktop_windows(limit=6)
+            if wins:
+                summary = ", ".join(
+                    f"{shield.redact_text(w.process_name or '')}:{shield.redact_text(w.title[:32])}"
+                    for w in wins
+                )
+                sections.append(f"Open windows: {summary}")
+    except Exception:
+        pass
     sections.append(f"Elements ({len(obs.elements)}):\n{_format_elements(obs, shield)}")
 
     user_text = "\n".join(sections)

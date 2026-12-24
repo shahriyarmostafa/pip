@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import difflib
+import re
 import time
 from collections import deque
 from ctypes import wintypes
@@ -14,7 +16,54 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION = 20
 ERROR_ACCESS_DENIED = 5
+SW_MAXIMIZE = 3
+SW_MINIMIZE = 6
 SW_RESTORE = 9
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x80
+
+_OVERLAY_TITLES = frozenset(
+    {"companion", "companion caption", "program manager", "windows input experience"}
+)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
+    "edge": ("msedge", "microsoft edge"),
+    "microsoft edge": ("msedge", "microsoft edge"),
+    "chrome": ("chrome", "google chrome"),
+    "google chrome": ("chrome", "google chrome"),
+    "antigravity": ("antigravity",),
+    "anti gravity": ("antigravity",),
+    "integriti": ("antigravity",),
+    "antigravity ide": ("antigravity",),
+    "vscode": ("code", "visual studio code"),
+    "vs code": ("code", "visual studio code"),
+    "visual studio code": ("code", "visual studio code"),
+    "explorer": ("explorer", "file explorer"),
+    "file explorer": ("explorer", "file explorer"),
+    "notepad": ("notepad",),
+    "spotify": ("spotify",),
+    "whatsapp": ("whatsapp",),
+    "discord": ("discord",),
+    "codeblocks": ("codeblocks",),
+}
+
+
+def _norm_win_text(text: str) -> str:
+    cleaned = _ZERO_WIDTH_RE.sub("", text or "")
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def is_overlay_window(win: WindowInfo) -> bool:
+    """Return True for Companion / Open Skydive / Windows shell helper windows."""
+    if not isinstance(win.title, str) or not isinstance(win.process_name, str):
+        return False
+    t_norm = _norm_win_text(win.title)
+    p_norm = win.process_name.strip().lower()
+    if p_norm == "companion-island.exe":
+        return True
+    if t_norm in _OVERLAY_TITLES or "open skydive" in t_norm:
+        return True
+    return False
 
 _INTERACTIVE_CONTROL_TYPES = frozenset(
     {
@@ -64,14 +113,25 @@ def _user32() -> ctypes.WinDLL:
     lib.IsWindowVisible.restype = wintypes.BOOL
     lib.IsIconic.argtypes = (wintypes.HWND,)
     lib.IsIconic.restype = wintypes.BOOL
+    lib.IsZoomed.argtypes = (wintypes.HWND,)
+    lib.IsZoomed.restype = wintypes.BOOL
+    lib.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    lib.GetWindowLongW.restype = ctypes.c_long
     lib.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
     lib.ShowWindow.restype = wintypes.BOOL
+    lib.BringWindowToTop.argtypes = (wintypes.HWND,)
+    lib.BringWindowToTop.restype = wintypes.BOOL
     lib.SetForegroundWindow.argtypes = (wintypes.HWND,)
     lib.SetForegroundWindow.restype = wintypes.BOOL
+    lib.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    lib.AttachThreadInput.restype = wintypes.BOOL
     return lib
 
 
 def _kernel32() -> ctypes.WinDLL:
+    lib = ctypes.WinDLL("kernel32", use_last_error=True)
+    lib.GetCurrentThreadId.argtypes = ()
+    lib.GetCurrentThreadId.restype = wintypes.DWORD
     lib = ctypes.WinDLL("kernel32", use_last_error=True)
     lib.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     lib.OpenProcess.restype = wintypes.HANDLE
@@ -305,32 +365,175 @@ def extract_interactive_elements(hwnd: int, max_nodes: int = 120, max_seconds: f
     return results
 
 
-def focus_window_by_title(title_substr: str) -> bool:
-    """Bring the first visible window whose title contains title_substr to the foreground."""
-    needle = (title_substr or "").strip().lower()
-    if not needle:
-        return False
-
+def list_desktop_windows(limit: int = 12) -> list[WindowInfo]:
+    """Enumerate visible top-level user windows in Z-order, skipping overlay/shell windows."""
+    if limit <= 0:
+        return []
     user32 = _user32()
-    found: list[int] = []
-
+    results: list[WindowInfo] = []
     enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = (enum_proc_type, wintypes.LPARAM)
     user32.EnumWindows.restype = wintypes.BOOL
 
-    def _callback(hwnd: int, _lparam: int) -> bool:
+    def _cb(hwnd: int, _lp: int) -> bool:
+        if len(results) >= limit:
+            return False
         if not user32.IsWindowVisible(hwnd):
             return True
-        title = _window_title(user32, hwnd)
-        if needle in title.lower():
-            found.append(int(hwnd))
-            return False
+        if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
+            return True
+        title = _window_title(user32, hwnd).strip()
+        if not title:
+            return True
+        iconic = bool(user32.IsIconic(hwnd))
+        rect = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            win_rect = Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        else:
+            win_rect = Rect(0, 0, 0, 0)
+        if not iconic and ((win_rect.right - win_rect.left) < 120 or (win_rect.bottom - win_rect.top) < 80):
+            return True
+        pid = _window_pid(user32, hwnd)
+        info = WindowInfo(
+            hwnd=int(hwnd),
+            title=_ZERO_WIDTH_RE.sub("", title),
+            process_name=_process_name(pid),
+            rect=win_rect,
+            is_elevated=False,
+        )
+        if is_overlay_window(info):
+            return True
+        results.append(info)
         return True
 
-    user32.EnumWindows(enum_proc_type(_callback), 0)
-    if not found:
+    user32.EnumWindows(enum_proc_type(_cb), 0)
+    return results
+
+
+def get_top_desktop_window_info() -> WindowInfo:
+    """Return active window if it is a real desktop app, otherwise the topmost visible user window."""
+    active = get_active_window_info()
+    if active.hwnd and not is_overlay_window(active):
+        return active
+    user32 = _user32()
+    windows = list_desktop_windows(limit=12)
+    for win in windows:
+        if not user32.IsIconic(win.hwnd):
+            return WindowInfo(
+                hwnd=win.hwnd,
+                title=win.title,
+                process_name=win.process_name,
+                rect=win.rect,
+                is_elevated=is_window_elevated(win.hwnd),
+            )
+    if windows:
+        w = windows[0]
+        return WindowInfo(
+            hwnd=w.hwnd,
+            title=w.title,
+            process_name=w.process_name,
+            rect=w.rect,
+            is_elevated=is_window_elevated(w.hwnd),
+        )
+    return active
+
+
+def focus_hwnd_reliable(hwnd: int) -> bool:
+    """Restore if minimized and reliably bring hwnd to the foreground across thread locks."""
+    if not hwnd or hwnd <= 0:
         return False
-    target = found[0]
-    if user32.IsIconic(target):
-        user32.ShowWindow(target, SW_RESTORE)
-    return bool(user32.SetForegroundWindow(target))
+    user32 = _user32()
+    kernel32 = _kernel32()
+    fg = int(user32.GetForegroundWindow() or 0)
+    cur_tid = int(kernel32.GetCurrentThreadId())
+    fg_tid = _window_pid_tid(user32, fg) if fg else 0
+    attached = False
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        user32.BringWindowToTop(hwnd)
+        return bool(user32.SetForegroundWindow(hwnd))
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+
+def _window_pid_tid(user32: ctypes.WinDLL, hwnd: int) -> int:
+    pid = wintypes.DWORD(0)
+    return int(user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)))
+
+
+def find_desktop_window(query: str, windows: list[WindowInfo] | None = None) -> WindowInfo | None:
+    """Match a desktop window by normalized title, process name, alias, or fuzzy token."""
+    norm = _norm_win_text(query)
+    if not norm:
+        return None
+    pool = windows if windows is not None else list_desktop_windows(limit=24)
+    if not pool:
+        return None
+    terms = list(dict.fromkeys([norm, *_PROCESS_ALIASES.get(norm, ())]))
+
+    # 1. Exact process stem or substring match on title/process (zero-width chars removed).
+    for term in terms:
+        for win in pool:
+            proc_stem = _norm_win_text(Path(win.process_name).stem) if win.process_name else ""
+            title_norm = _norm_win_text(win.title)
+            if term == proc_stem or term == title_norm:
+                return win
+    for term in terms:
+        for win in pool:
+            proc_stem = _norm_win_text(Path(win.process_name).stem) if win.process_name else ""
+            title_norm = _norm_win_text(win.title)
+            if term in title_norm or (len(term) >= 3 and term in proc_stem):
+                return win
+
+    # 2. Fuzzy match across process stems and title words (handles STT slips like "integriti").
+    token_map: dict[str, WindowInfo] = {}
+    for win in pool:
+        if win.process_name:
+            stem = _norm_win_text(Path(win.process_name).stem)
+            if stem and stem not in token_map:
+                token_map[stem] = win
+        title_norm = _norm_win_text(win.title)
+        if title_norm and title_norm not in token_map:
+            token_map[title_norm] = win
+        for word in re.split(r"[\s\-–—|:.,]+", title_norm):
+            if len(word) >= 4 and word not in token_map:
+                token_map[word] = win
+    close = difflib.get_close_matches(norm, token_map.keys(), n=1, cutoff=0.72)
+    if close:
+        return token_map[close[0]]
+    return None
+
+
+def minimize_window(query: str | None = None) -> WindowInfo | None:
+    """Minimize the matched desktop window (or top visible desktop window if unspecified)."""
+    q = _norm_win_text(query or "")
+    target = get_top_desktop_window_info() if q in ("", "this", "window", "current", "it", "that") else find_desktop_window(q)
+    if target is None or not target.hwnd or is_overlay_window(target):
+        return None
+    user32 = _user32()
+    user32.ShowWindow(target.hwnd, SW_MINIMIZE)
+    return target
+
+
+def maximize_window(query: str | None = None) -> WindowInfo | None:
+    """Maximize and bring to foreground the matched desktop window (or top visible window)."""
+    q = _norm_win_text(query or "")
+    target = get_top_desktop_window_info() if q in ("", "this", "window", "current", "it", "that") else find_desktop_window(q)
+    if target is None or not target.hwnd or is_overlay_window(target):
+        return None
+    user32 = _user32()
+    user32.ShowWindow(target.hwnd, SW_MAXIMIZE)
+    focus_hwnd_reliable(target.hwnd)
+    return target
+
+
+def focus_window_by_title(title_substr: str) -> bool:
+    """Bring the first matching desktop window (by title, process, alias, or fuzzy match) to front."""
+    target = find_desktop_window(title_substr)
+    if target is None or not target.hwnd:
+        return False
+    return focus_hwnd_reliable(target.hwnd)
