@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -264,6 +265,11 @@ class AgentController:
                     return
 
                 window = self.driver.active_window_info()
+                w_low = (window.title or "").strip().lower()
+                if (w_low == "companion" or "open skydive" in w_low) and hasattr(self.driver, "focus_last_desktop_window"):
+                    if self.driver.focus_last_desktop_window():
+                        time.sleep(0.08)
+                        window = self.driver.active_window_info()
                 block_reason = self.shield.is_window_blocked(window)
                 if block_reason is not None:
                     self._emit_blocked(block_reason, window.title)

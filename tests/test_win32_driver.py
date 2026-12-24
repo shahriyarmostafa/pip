@@ -202,6 +202,19 @@ def test_kill_switch_logs_warning_and_clears_thread_id_on_register_failure(caplo
     assert any("F12" in rec.message for rec in caplog.records)
 
 
+def test_resolve_windows_app_handles_websites_and_domains():
+    from open_skydive.driver.windows import _resolve_windows_app
+
+    uri, parts = _resolve_windows_app("youtube")
+    assert uri == "https://www.youtube.com" and parts is None
+
+    uri2, parts2 = _resolve_windows_app("youtube.com")
+    assert uri2 == "https://youtube.com" and parts2 is None
+
+    uri3, parts3 = _resolve_windows_app("notepad.exe")
+    assert uri3 is None and parts3 == ["notepad.exe"]
+
+
 def test_extract_interactive_elements_fails_closed_when_is_password_raises():
     class _BrokenRect:
         left, top, right, bottom = 10, 10, 120, 40

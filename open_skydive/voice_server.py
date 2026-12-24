@@ -95,10 +95,36 @@ def _open_uri_safe(uri: str, driver: Any) -> None:
         os.startfile(uri)  # noqa: S606
 
 
+_LEADING_FILLER_RE = re.compile(
+    r"^(?:(?:okay|ok|so|hey|hi|hello|um|uh|well|please|now|just|"
+    r"can\s+you|could\s+you|would\s+you|will\s+you|"
+    r"i\s+want\s+you\s+to|i\s+need\s+you\s+to|go\s+ahead\s+and)[,\s]+)+",
+    re.IGNORECASE,
+)
+_TRAILING_FILLER_RE = re.compile(
+    r"(?:[,\s]+(?:okay|ok|please|thanks|thank\s+you|for\s+me|right\s+now|now))+[.!?]*$|[.!?]+$",
+    re.IGNORECASE,
+)
+
+
+def _strip_conversational_filler(text: str) -> str:
+    clean = (text or "").strip()
+    for _ in range(3):
+        prev = clean
+        clean = _LEADING_FILLER_RE.sub("", clean).strip()
+        clean = _TRAILING_FILLER_RE.sub("", clean).strip()
+        if clean == prev:
+            break
+    return clean
+
+
 def try_instant_action(goal: str, driver: Any) -> str | None:
     """Fast-path safe unambiguous desktop actions (apps, known websites, web search) in <50ms."""
-    text = (goal or "").strip()
-    if not text or len(text) > 200 or _SHELL_WORDS_RE.search(text):
+    raw = (goal or "").strip()
+    if not raw or len(raw) > 240 or _SHELL_WORDS_RE.search(raw):
+        return None
+    text = _strip_conversational_filler(raw)
+    if not text:
         return None
 
     m_yt = _SEARCH_YT_RE.match(text)
@@ -106,32 +132,32 @@ def try_instant_action(goal: str, driver: Any) -> str | None:
         query = m_yt.group(1).strip()
         if query:
             _open_uri_safe(f"https://www.youtube.com/results?search_query={quote_plus(query)}", driver)
-            return f"Opened YouTube search for “{query}”."
+            return f"Done — I opened YouTube search for “{query}”. What would you like me to do next?"
 
     m_web = _SEARCH_WEB_RE.match(text)
     if m_web:
         query = m_web.group(1).strip()
         if query:
             _open_uri_safe(f"https://www.google.com/search?q={quote_plus(query)}", driver)
-            return f"Searching Google for “{query}”."
+            return f"Done — I'm searching Google for “{query}”. What would you like me to do next?"
 
     m_open = _OPEN_RE.match(text)
     if m_open:
-        target = m_open.group(1).strip()
+        target = _strip_conversational_filler(m_open.group(1))
         # Don't intercept compound instructions ("open notepad and type hello").
         if re.search(r"\b(?:and|then)\b", target, re.IGNORECASE):
             return None
         low = target.lower()
         if low in _SAFE_APPS:
             driver.execute(Action(type="open_app", app=_SAFE_APPS[low]), [])
-            return f"Opened {target}."
+            return f"Done — I just opened {target}. What would you like me to do next?"
         if low in _SAFE_SITES:
             _open_uri_safe(_SAFE_SITES[low], driver)
-            return f"Opened {target}."
+            return f"Done — I just opened {target}. What would you like me to do next?"
         if _DOMAIN_RE.match(target):
             url = target if target.lower().startswith(("http://", "https://")) else f"https://{target}"
             _open_uri_safe(url, driver)
-            return f"Opened {target}."
+            return f"Done — I just opened {target}. What would you like me to do next?"
 
     return None
 
@@ -237,6 +263,8 @@ class AgentBridgeRuntime:
                 self._state = str(evt.get("state") or "idle")
             elif etype == "step":
                 msg = str(evt.get("speak") or evt.get("message") or evt.get("action") or "").strip()
+                if msg.lower().startswith("retrying after invalid json"):
+                    return
                 if msg and (not self._steps or self._steps[-1] != msg):
                     self._steps.append(msg)
                     self._steps = self._steps[-12:]

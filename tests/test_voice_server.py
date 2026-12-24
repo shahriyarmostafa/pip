@@ -110,3 +110,20 @@ def test_try_instant_action_blocks_shell_and_compound_commands() -> None:
     reply = try_instant_action("search youtube for lo-fi beats", drv)
     assert reply is not None and "youtube" in reply.lower()
     drv.execute.assert_called_once()
+
+
+def test_try_instant_action_handles_conversational_youtube_phrasing() -> None:
+    drv = MagicMock()
+    reply = try_instant_action("Okay, so I want you to open YouTube, okay?", drv)
+    assert reply is not None and "youtube" in reply.lower()
+    drv.execute.assert_called_once()
+    action = drv.execute.call_args[0][0]
+    assert action.app == "https://www.youtube.com"
+
+
+def test_agent_bridge_filters_internal_json_retry_steps() -> None:
+    fake_app = SimpleNamespace(config=AppConfig(llm_provider="ollama"), driver=MagicMock(), agent=MagicMock())
+    bridge = AgentBridgeRuntime(app_container=fake_app)
+    bridge._on_event({"type": "step", "message": "Retrying after invalid JSON: bad format"})
+    bridge._on_event({"type": "step", "message": "Opening YouTube"})
+    assert bridge.status()["steps"] == ["Opening YouTube"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -63,7 +64,33 @@ _SAFE_APP_ALIASES: dict[str, str] = {
     "excel": "excel.exe",
     "powerpoint": "powerpnt.exe",
     "whatsapp": "https://web.whatsapp.com",
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "browser": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "claude": "https://claude.ai",
+    "reddit": "https://www.reddit.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com",
+    "netflix": "https://www.netflix.com",
+    "twitch": "https://www.twitch.tv",
+    "linkedin": "https://www.linkedin.com",
+    "amazon": "https://www.amazon.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "maps": "https://maps.google.com",
+    "google maps": "https://maps.google.com",
+    "drive": "https://drive.google.com",
+    "google drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "google docs": "https://docs.google.com",
 }
+
+_BARE_DOMAIN_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s]*)?$", re.IGNORECASE)
+_LOCAL_EXT_SUFFIXES = (".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".py", ".sh", ".js", ".scr", ".dll")
 
 
 def _find_app_path_registry(exe_name: str) -> str | None:
@@ -95,6 +122,9 @@ def _resolve_windows_app(raw: str) -> tuple[str | None, list[str] | None]:
 
     if low.startswith(("https://", "http://", "ms-settings:", "ms-screenclip:")):
         return cleaned, None
+
+    if " " not in cleaned and _BARE_DOMAIN_RE.match(cleaned) and not low.endswith(_LOCAL_EXT_SUFFIXES):
+        return f"https://{cleaned}", None
 
     parts = [_strip_outer_quotes(tok) for tok in shlex.split(cleaned, posix=False)]
     if not parts:
@@ -289,3 +319,42 @@ class WindowsDriver(PlatformDriver):
             return bool(user32.SetForegroundWindow(wintypes.HWND(hwnd)))
         except Exception:
             return False
+
+    def focus_last_desktop_window(self) -> bool:
+        """Focus the top-most visible user window, skipping Companion / Open Skydive overlays."""
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            target: list[int] = []
+            cb_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+            def _enum_cb(hwnd: int, _lp: int) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                ex = user32.GetWindowLongW(hwnd, -20)
+                if ex & 0x80:  # WS_EX_TOOLWINDOW
+                    return True
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buf, 256)
+                title = (buf.value or "").strip()
+                if not title:
+                    return True
+                low = title.lower()
+                if low in ("companion", "program manager") or "open skydive" in low:
+                    return True
+                rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                if (rect.right - rect.left) < 120 or (rect.bottom - rect.top) < 80:
+                    return True
+                target.append(int(hwnd))
+                return False
+
+            user32.EnumWindows(cb_type(_enum_cb), 0)
+            if target:
+                return bool(user32.SetForegroundWindow(wintypes.HWND(target[0])))
+        except Exception:
+            return False
+        return False
