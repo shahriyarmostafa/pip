@@ -132,6 +132,8 @@ def _load_start_apps(force: bool = False) -> dict[str, tuple[str, str]]:
         kwargs: dict[str, object] = {
             "capture_output": True,
             "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
             "timeout": 8,
             "check": False,
         }
@@ -139,7 +141,13 @@ def _load_start_apps(force: bool = False) -> dict[str, tuple[str, str]]:
         if create_no_window:
             kwargs["creationflags"] = create_no_window
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress",
+            ],
             **kwargs,  # type: ignore[arg-type]
         )
         raw = (proc.stdout or "").strip()
@@ -183,13 +191,13 @@ def resolve_start_app(query: str, *, allow_refresh: bool = False) -> tuple[str, 
     if norm in catalog:
         return catalog[norm]
     word_re = re.compile(rf"(?:^|\b){re.escape(norm)}(?:\b|$)")
+    word_hits = [k for k in catalog if word_re.search(k)]
+    if word_hits:
+        best = min(word_hits, key=lambda k: (len(k), not k.startswith(norm)))
+        return catalog[best]
     prefix_hits = [k for k in catalog if k.startswith(norm)]
     if prefix_hits:
         best = min(prefix_hits, key=len)
-        return catalog[best]
-    word_hits = [k for k in catalog if word_re.search(k)]
-    if word_hits:
-        best = min(word_hits, key=len)
         return catalog[best]
     close = difflib.get_close_matches(norm, catalog.keys(), n=1, cutoff=0.78)
     if close:

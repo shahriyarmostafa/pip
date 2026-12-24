@@ -24,6 +24,7 @@ _OLLAMA_PLAN_SCHEMA: dict[str, Any] = {
         "requires_confirm": {"type": "boolean"},
         "actions": {
             "type": "array",
+            "minItems": 1,
             "items": {
                 "type": "object",
                 "properties": {

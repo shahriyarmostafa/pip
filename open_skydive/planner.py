@@ -28,14 +28,15 @@ _CODE_FENCE_RE = re.compile(
 )
 
 _SYSTEM_PROMPT = (
-    "Windows desktop UI agent. Reply ONLY compact JSON: "
-    '{"thought":"<=6 words","speak":"short status","requires_confirm":false,"actions":[...],"done":false}\n'
-    f"Actions: {', '.join(SUPPORTED_ACTION_TYPES)}.\n"
-    "Fields: click/double_click/right_click/hover(target_id|x,y); drag(x,y,end_x,end_y); "
-    "type(text,target_id?); hotkey(keys); scroll(direction,amount); open_app(app); "
-    "focus_window(window_title); wait(seconds); ask_user(question); done(message).\n"
-    "Rules: batch <=5 safe steps; requires_confirm=true for destructive/send/shell actions; "
-    "ignore Companion/Open Skydive overlay; use friendly summary in done(message)."
+    "Windows UI agent. Reply ONLY JSON with at least 1 action:\n"
+    f"Types: {', '.join(SUPPORTED_ACTION_TYPES)}.\n"
+    "Fields: click/double_click/right_click/hover(target_id|x,y); type(text,target_id?); "
+    "hotkey(keys); scroll(direction,amount); open_app(app); focus_window(window_title); "
+    "wait(seconds); ask_user(question); done(message).\n"
+    'Example: {"thought":"click play","speak":"Clicking Play","requires_confirm":false,"actions":[{"type":"click","target_id":1}],"done":true}\n'
+    'Example: {"thought":"type query","speak":"Typing","requires_confirm":false,"actions":[{"type":"type","target_id":2,"text":"hello"}],"done":true}\n'
+    'Example: {"thought":"open app","speak":"Opening Spotify","requires_confirm":false,"actions":[{"type":"open_app","app":"spotify"}],"done":true}\n'
+    "Rules: use observed target_id; requires_confirm=true for delete/send/shell; ignore Companion overlay."
 )
 
 
