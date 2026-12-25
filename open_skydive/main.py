@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from open_skydive.agent import AgentController
+from open_skydive.antigravity_client import AntigravityClient, ConnectivityCache
 from open_skydive.config import AppConfig, load_api_key, load_config
 from open_skydive.driver.windows import WindowsDriver
 from open_skydive.privacy import AuditLogger, PrivacyShield
@@ -43,6 +44,8 @@ class AppContainer:
     driver: WindowsDriver
     agent: AgentController
     bridge: HudBridge
+    antigravity: AntigravityClient | None = None
+    connectivity: ConnectivityCache | None = None
 
 
 def _should_show_privacy_notice(state_dir: Path) -> bool:
@@ -69,7 +72,23 @@ def build_app(base_dir: Path | None = None) -> AppContainer:
 
     shield = PrivacyShield(config, api_key=api_key)
     audit = AuditLogger(root / "logs" / "audit.jsonl", shield, wipe_on_exit=config.wipe_logs_on_exit)
-    router = OpenRouterClient(config, api_key, state_dir, audit=audit)
+    connectivity = ConnectivityCache()
+    antigravity = (
+        AntigravityClient(
+            model=config.antigravity_model,
+            vision_image_path=state_dir / "live_screen.jpg",
+        )
+        if str(getattr(config, "llm_provider", "") or "").strip().lower() == "antigravity"
+        else None
+    )
+    router = OpenRouterClient(
+        config,
+        api_key,
+        state_dir,
+        audit=audit,
+        antigravity_client=antigravity,
+        connectivity=connectivity,
+    )
     tts = OfflineTTS(enabled=config.tts_enabled)
     stt = OptionalVoiceSTT(
         model_size=config.stt_model_size,
@@ -77,7 +96,11 @@ def build_app(base_dir: Path | None = None) -> AppContainer:
         gain=config.mic_gain,
     )
     overlay = TargetOverlay()
-    driver = WindowsDriver(on_before_pointer=overlay.pulse, init_dpi=False)
+    driver = WindowsDriver(
+        on_before_pointer=overlay.pulse,
+        on_before_hover=overlay.move_to,
+        init_dpi=False,
+    )
 
     bridge_ref: list[HudBridge] = []
 
@@ -121,6 +144,8 @@ def build_app(base_dir: Path | None = None) -> AppContainer:
         driver=driver,
         agent=agent,
         bridge=bridge,
+        antigravity=antigravity,
+        connectivity=connectivity,
     )
 
 
@@ -157,6 +182,8 @@ def main(base_dir: Path | None = None) -> None:
             worker.join(timeout=1.5)
         app.tts.close()
         app.router.close()
+        if app.antigravity is not None:
+            app.antigravity.close()
         app.audit.close()
 
 

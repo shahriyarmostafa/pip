@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -9,7 +10,7 @@ from typing import Any
 
 from open_skydive.config import AppConfig
 from open_skydive.driver.base import PlatformDriver
-from open_skydive.guardrails import evaluate_batch
+from open_skydive.guardrails import check_goal_action_mismatch, evaluate_batch
 from open_skydive.models import Action, HudState
 from open_skydive.planner import build_messages, parse_plan_response, should_escalate_to_vision
 from open_skydive.privacy import AuditLogger, PrivacyShield
@@ -22,6 +23,17 @@ _EXPECTED_CHANGE_ACTIONS = frozenset(
     {"open_app", "focus_window", "minimize_window", "maximize_window", "close_window", "wait"}
 )
 _PIXEL_CHANGE_OK_ACTIONS = frozenset({"hover", "scroll", "type", "hotkey"})
+_PASSIVE_ONLY_ACTIONS = frozenset({"hover", "wait", "focus_window"})
+_NEEDS_TYPE_RE = re.compile(r"\b(?:type|write|search)\b", re.IGNORECASE)
+_NEEDS_PLAY_RE = re.compile(r"\bplay\b", re.IGNORECASE)
+_NEEDS_SUBMIT_RE = re.compile(r"\b(?:search|submit|look\s+up|google)\b", re.IGNORECASE)
+_MULTI_PART_GOAL_RE = re.compile(r"\b(?:and|then|type|write|play|search|click|press|scroll)\b", re.IGNORECASE)
+_NO_PIXEL_CHECK_ACTIONS = frozenset(
+    {
+        "hotkey", "scroll", "minimize_window", "maximize_window",
+        "close_window", "focus_window", "open_app", "wait", "hover", "done", "ask_user",
+    }
+)
 
 
 def _is_hex64(val: str) -> bool:
@@ -220,6 +232,12 @@ class AgentController:
         return self._elevated_resumed
 
     def _emit_blocked(self, reason: str, window_title: str) -> None:
+        agy = getattr(self.router, "_antigravity_client", None)
+        if agy is not None and hasattr(agy, "clear_vision_image"):
+            try:
+                agy.clear_vision_image()
+            except Exception:
+                pass
         self.audit.record({"event": "window_blocked", "reason": reason, "window": window_title})
         self._set_state(HudState.BLOCKED)
         self._emit({"type": "blocked", "reason": reason, "window": window_title})
@@ -229,6 +247,21 @@ class AgentController:
         self.audit.record({"event": "task_aborted", "reason": reason})
         self._set_state(HudState.IDLE)
         self._emit({"type": "done", "message": reason, "aborted": True})
+
+    def _wait_for_window_change(self, pre_hwnd: int, max_seconds: float = 0.45) -> bool:
+        """Poll active hwnd in short ticks and return early as soon as a new window appears."""
+        deadline = time.monotonic() + max(0.0, float(max_seconds))
+        while time.monotonic() < deadline:
+            if self._stop_event.is_set():
+                return False
+            try:
+                cur = self.driver.active_window_info()
+                if cur.hwnd != pre_hwnd and not _is_overlay_win(cur):
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.04)
+        return False
 
     def _maybe_restore_focus(self, target_hwnd: int) -> None:
         if target_hwnd <= 0:
@@ -287,6 +320,11 @@ class AgentController:
             armed = True
             self._set_state(HudState.THINKING)
             calls_used = 0
+            vision_calls_used = 0
+            last_call_used_vision = False
+            no_effect_retries = 0
+            stagnant_calls = 0
+            last_batch_sig: tuple[tuple[str, int | None], ...] | None = None
             last_feedback = ""
             last_batch_no_change = False
             approved_elevated_hwnd: int | None = None
@@ -327,12 +365,14 @@ class AgentController:
                         return
 
                 self._set_state(HudState.THINKING)
+                t_cap0 = time.perf_counter()
                 obs = self.driver.observe(
                     include_screenshot=False,
                     max_nodes=self.config.uia_max_nodes,
                     max_width=self.config.vision_max_width,
                     jpeg_quality=self.config.vision_jpeg_quality,
                 )
+                capture_ms = (time.perf_counter() - t_cap0) * 1000.0
                 post_obs_block = self.shield.is_window_blocked(obs.window)
                 if post_obs_block is not None:
                     self._emit_blocked(post_obs_block, obs.window.title)
@@ -345,13 +385,30 @@ class AgentController:
                     last_batch_no_change=last_batch_no_change,
                     vision_enabled=self._vision_enabled(),
                 )
+                if use_vision and (
+                    vision_calls_used >= 2
+                    or (last_call_used_vision and not last_batch_no_change)
+                ):
+                    use_vision = False
+                last_call_used_vision = use_vision
                 if use_vision:
+                    vision_calls_used += 1
+                if use_vision:
+                    if last_batch_no_change:
+                        lc = getattr(self.driver, "_live_cache", None)
+                        if lc is not None and hasattr(lc, "invalidate"):
+                            try:
+                                lc.invalidate()
+                            except Exception:
+                                pass
+                    t_vis0 = time.perf_counter()
                     obs = self.driver.observe(
                         include_screenshot=True,
                         max_nodes=self.config.uia_max_nodes,
                         max_width=self.config.vision_max_width,
                         jpeg_quality=self.config.vision_jpeg_quality,
                     )
+                    capture_ms += (time.perf_counter() - t_vis0) * 1000.0
                     post_vis_block = self.shield.is_window_blocked(obs.window)
                     if post_vis_block is not None:
                         self._emit_blocked(post_vis_block, obs.window.title)
@@ -367,6 +424,7 @@ class AgentController:
                 )
 
                 calls_used += 1
+                t_mod0 = time.perf_counter()
                 try:
                     raw_reply, model_id = self.router.chat(
                         messages,
@@ -441,8 +499,14 @@ class AgentController:
                     self._emit({"type": "error", "message": msg})
                     return
 
+                model_ms = (time.perf_counter() - t_mod0) * 1000.0
                 try:
-                    plan = parse_plan_response(raw_reply, max_actions=self.config.max_actions_per_batch)
+                    batch_cap = (
+                        max(self.config.max_actions_per_batch, 5)
+                        if str(model_id).startswith("antigravity/")
+                        else self.config.max_actions_per_batch
+                    )
+                    plan = parse_plan_response(raw_reply, max_actions=batch_cap)
                 except ValueError as exc:
                     self.audit.record({"event": "invalid_plan_json", "model": model_id, "error": str(exc)})
                     last_feedback = f"Previous reply was invalid JSON ({exc}). Return ONLY one valid JSON object."
@@ -458,6 +522,24 @@ class AgentController:
 
                 if plan.speak:
                     self._speak(plan.speak)
+
+                mismatch = check_goal_action_mismatch(clean_goal, plan.actions)
+                if mismatch is not None:
+                    self.audit.record({"event": "accidental_action_blocked", "reason": mismatch, "model": model_id})
+                    last_feedback = (
+                        f"Blocked accidental action ({mismatch}). "
+                        "Only do what the user asked, or emit ask_user if ambiguous."
+                    )
+                    last_batch_no_change = False
+                    self._emit(
+                        {
+                            "type": "step",
+                            "message": f"Blocked accidental action: {mismatch}",
+                            "model": model_id,
+                            "call": calls_used,
+                        }
+                    )
+                    continue
 
                 decision = evaluate_batch(
                     plan.actions,
@@ -495,16 +577,33 @@ class AgentController:
 
                 self._set_state(HudState.ACTING)
                 pre_hwnd = obs.window.hwnd
+                pre_title = obs.window.title
                 has_ui_actions = any(a.type not in ("done", "ask_user") for a in plan.actions)
                 single_done = len(plan.actions) == 1 and plan.done
+                verify_effect = any(a.type not in _NO_PIXEL_CHECK_ACTIONS for a in plan.actions)
                 baseline_hash = (
                     self.driver.region_hash(obs.window.rect)
-                    if (has_ui_actions and not single_done)
+                    if (has_ui_actions and (not single_done or verify_effect))
                     else ("" if single_done else obs.region_hash)
                 )
                 diverged = False
                 ran_action = False
+                batch_executed_types: list[str] = []
+                execute_ms = 0.0
                 count, limit = self._budget_snapshot()
+
+                def _emit_turn_timing() -> None:
+                    rec = {
+                        "event": "turn_timing",
+                        "call": calls_used,
+                        "model": model_id,
+                        "capture_ms": round(capture_ms, 1),
+                        "model_ms": round(model_ms, 1),
+                        "execute_ms": round(execute_ms, 1),
+                        "actions": len(batch_executed_types),
+                    }
+                    self.audit.record(rec)
+                    self._emit({"type": "timing", **rec})
 
                 for idx, action in enumerate(plan.actions):
                     abort_reason = self._check_abort()
@@ -514,6 +613,7 @@ class AgentController:
 
                     if action.type == "done":
                         msg = action.message or plan.speak or "Done"
+                        _emit_turn_timing()
                         self._record_turn(clean_goal, msg)
                         self.audit.record({"event": "task_done", "message": msg, "model": model_id, "calls": calls_used})
                         self._set_state(HudState.DONE)
@@ -556,14 +656,34 @@ class AgentController:
                         return
 
                     if action.target_id is not None and not any(el.id == action.target_id for el in obs.elements):
+                        if not obs.elements and (not self._vision_enabled() or vision_calls_used >= 2):
+                            question = "I couldn't see any clickable controls on this window — where should I click?"
+                            self._record_turn(clean_goal, f"Asked user: {question}")
+                            self.audit.record({"event": "ask_user", "question": question, "model": model_id})
+                            self._set_state(HudState.IDLE)
+                            self._emit(
+                                {
+                                    "type": "done",
+                                    "message": question,
+                                    "question": question,
+                                    "ask_user": True,
+                                    "model": model_id,
+                                    "count": count,
+                                    "limit": limit,
+                                }
+                            )
+                            return
                         diverged = True
                         last_feedback = f"Target id {action.target_id} not in current observation; re-observing."
                         self._emit({"type": "step", "message": last_feedback, "model": model_id})
                         break
 
+                    t_ex0 = time.perf_counter()
                     self.driver.execute(action, obs.elements)
+                    execute_ms += (time.perf_counter() - t_ex0) * 1000.0
                     ran_action = True
                     executed_summary.append(action.type)
+                    batch_executed_types.append(action.type)
                     self.audit.record(
                         {
                             "event": "action_executed",
@@ -616,8 +736,22 @@ class AgentController:
                                     break
                                 baseline_hash = self.driver.region_hash(obs.window.rect)
                             else:
+                                next_ui = next(
+                                    (a for a in plan.actions[idx + 1 :] if a.type not in ("done", "ask_user")),
+                                    None,
+                                )
+                                allow_dropdown_px = bool(
+                                    action.type == "click"
+                                    and next_ui is not None
+                                    and next_ui.type in ("type", "hotkey")
+                                    and next_ui.target_id is None
+                                )
                                 cur_hash = self.driver.region_hash(obs.window.rect)
-                                hash_changed = _hashes_diverged(baseline_hash, cur_hash)
+                                hash_changed = _hashes_diverged(
+                                    baseline_hash,
+                                    cur_hash,
+                                    min_bits=40 if allow_dropdown_px else 22,
+                                )
                                 if hwnd_changed or hash_changed:
                                     diverged = True
                                     last_feedback = (
@@ -645,13 +779,86 @@ class AgentController:
                     return
 
                 if plan.done and not diverged:
+                    if calls_used < self.config.max_calls_per_task and batch_executed_types:
+                        if all(t in _PASSIVE_ONLY_ACTIONS for t in batch_executed_types):
+                            last_feedback = (
+                                "Only passive actions (hover/wait/focus) ran — the goal is NOT complete yet. "
+                                "Click, type, or press Enter to finish it."
+                            )
+                            last_batch_no_change = False
+                            continue
+                        if (
+                            _NEEDS_TYPE_RE.search(clean_goal)
+                            and "type" not in executed_summary
+                            and set(batch_executed_types).issubset(
+                                {"open_app", "click", "double_click", "focus_window", "wait", "hover"}
+                            )
+                        ):
+                            if "open_app" in batch_executed_types:
+                                self._wait_for_window_change(pre_hwnd, 0.45)
+                            last_feedback = (
+                                "Not done yet — you have not typed the text yet. "
+                                "Type it and press Enter if needed."
+                            )
+                            last_batch_no_change = False
+                            continue
+                        if (
+                            _NEEDS_PLAY_RE.search(clean_goal)
+                            and not any(t in executed_summary for t in ("click", "double_click", "hotkey"))
+                        ):
+                            if "open_app" in batch_executed_types:
+                                self._wait_for_window_change(pre_hwnd, 0.45)
+                            last_feedback = (
+                                "Not done yet — playback has not started. "
+                                "Click the result or press Enter/play to start playback."
+                            )
+                            last_batch_no_change = False
+                            continue
+                        if batch_executed_types == ["open_app"] and _MULTI_PART_GOAL_RE.search(clean_goal):
+                            self._wait_for_window_change(pre_hwnd, 0.45)
+                            last_feedback = "App opened — now complete the rest of the goal on the new window."
+                            last_batch_no_change = False
+                            continue
+                        if (
+                            _NEEDS_SUBMIT_RE.search(clean_goal)
+                            and "type" in executed_summary
+                            and batch_executed_types[-1] == "type"
+                        ):
+                            last_feedback = "You typed the query — now press Enter or click Search to submit it."
+                            last_batch_no_change = False
+                            continue
+                        if no_effect_retries < 2 and any(t not in _NO_PIXEL_CHECK_ACTIONS for t in batch_executed_types):
+                            time.sleep(0.06)
+                            after_win = self.driver.active_window_info()
+                            after_hash = self.driver.region_hash(obs.window.rect)
+                            win_changed = (after_win.hwnd != pre_hwnd) or (after_win.title != pre_title)
+                            px_changed = bool(baseline_hash and after_hash and after_hash != baseline_hash)
+                            if baseline_hash and after_hash and not win_changed and not px_changed:
+                                no_effect_retries += 1
+                                last_batch_no_change = True
+                                last_feedback = (
+                                    f"Action ({', '.join(batch_executed_types)}) produced NO visible change on screen "
+                                    "(window and pixels unchanged). Focus the right control or choose a different "
+                                    f"target_id/method to actually fulfill: {clean_goal}"
+                                )
+                                self._emit(
+                                    {
+                                        "type": "step",
+                                        "message": "Retrying — previous action had no visible effect",
+                                        "model": model_id,
+                                    }
+                                )
+                                continue
+                            no_effect_retries = 0
                     msg = plan.speak or "Done"
+                    _emit_turn_timing()
                     self._record_turn(clean_goal, msg)
                     self.audit.record({"event": "task_done", "message": msg, "model": model_id, "calls": calls_used})
                     self._set_state(HudState.DONE)
                     self._emit({"type": "done", "message": msg, "model": model_id, "count": count, "limit": limit})
                     return
 
+                _emit_turn_timing()
                 if ran_action and not diverged:
                     after_hash = self.driver.region_hash(obs.window.rect)
                     last_batch_no_change = bool(baseline_hash and after_hash and after_hash == baseline_hash)
@@ -661,6 +868,19 @@ class AgentController:
                     last_feedback = "No actions were executed."
                 else:
                     last_batch_no_change = False
+
+                sig = tuple((a.type, a.target_id) for a in plan.actions)
+                if last_batch_no_change and sig == last_batch_sig:
+                    stagnant_calls += 1
+                else:
+                    stagnant_calls = 0
+                last_batch_sig = sig
+                if stagnant_calls >= 4:
+                    msg = "Stopped after repeated no-progress attempts."
+                    self.audit.record({"event": "stagnation_stop", "calls": calls_used})
+                    self._set_state(HudState.ERROR)
+                    self._emit({"type": "error", "message": msg})
+                    return
 
             msg = f"Reached max calls per task ({self.config.max_calls_per_task})."
             self.audit.record({"event": "max_calls_reached", "calls": calls_used})

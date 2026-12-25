@@ -7,6 +7,8 @@ export interface CaptionState {
   heard: string;
   streaming: boolean;
   visible: boolean;
+  badge?: string;
+  badgeTone?: string;
 }
 
 export function SideCaptionView({ caption, standalone = false }: { caption: CaptionState; standalone?: boolean }) {
@@ -22,7 +24,16 @@ export function SideCaptionView({ caption, standalone = false }: { caption: Capt
             exit={{ opacity: 0, x: 14 }}
             transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
           >
-            {caption.heard && <div className="side-caption-heard">{caption.heard}</div>}
+            {(caption.badge || caption.heard) && (
+              <div className="side-caption-meta">
+                {caption.heard && <div className="side-caption-heard">{caption.heard}</div>}
+                {caption.badge && (
+                  <span className={`side-caption-badge tone-${caption.badgeTone || 'agy'}`}>
+                    <i />{caption.badge}
+                  </span>
+                )}
+              </div>
+            )}
             {caption.text && (
               <div className="side-caption-text">
                 {caption.text}

@@ -2,23 +2,37 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Callable
 import difflib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 import re
+import socket
 import sys
 import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, urlparse
 
+from open_skydive.antigravity_client import (
+    AntigravityError,
+    AntigravityOfflineError,
+    AntigravityQuotaError,
+)
 from open_skydive.config import load_config
-from open_skydive.driver import win32_ocr, win32_uia
+from open_skydive.router import is_complex_prompt
+from open_skydive.driver import win32_input, win32_ocr, win32_uia
+from open_skydive.driver.live_screen import LiveScreenCache
 from open_skydive.driver.windows import WindowsDriver, prewarm_start_apps, resolve_start_app
 from open_skydive.guardrails import _RISKY_LABEL_RE
 from open_skydive.models import Action, Rect, WindowInfo
+from open_skydive.skill_memory import SkillMemory
+from open_skydive.ui.target_overlay import restore_system_cursor
 from open_skydive.voice.stt import OptionalVoiceSTT
+from open_skydive.web_search import format_snippets_for_prompt, search_web_snippets
 
 try:
     import httpx
@@ -136,10 +150,25 @@ _TRAILING_FILLER_RE = re.compile(
 )
 
 
+_WAKE_PIP_FIX_RE = re.compile(
+    r"\b(hey|hi|hello|yo|okay|ok|alright)\s+(?:peep|bip|pipp|pipe|pip)\b",
+    re.IGNORECASE,
+)
+_WAKE_ONLY_RE = re.compile(
+    r"^(?:(?:hey|hi|hello|yo|okay|ok|alright)[,\s]+)?pip[!?.]*$",
+    re.IGNORECASE,
+)
+_WAKE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|hi|hello|yo|okay|ok|alright)[,\s]+)?pip[,\s:!-]+",
+    re.IGNORECASE,
+)
+
+
 def _strip_conversational_filler(text: str) -> str:
     clean = (text or "").strip()
     for _ in range(4):
         prev = clean
+        clean = _WAKE_PREFIX_RE.sub("", clean).strip()
         clean = _LEADING_FILLER_RE.sub("", clean).strip()
         clean = _TRAILING_FILLER_RE.sub("", clean).strip()
         if clean == prev:
@@ -152,18 +181,20 @@ _SPOTIFY_PLAY_RE = re.compile(
     re.IGNORECASE,
 )
 _YT_OPEN_AND_RE = re.compile(
-    r"^(?:open|launch|go\s+to)\s+youtube\s+and\s+(?:search(?:\s+for)?|play)\s+(.+)$",
+    r"^(?:open|launch|go\s+to)\s+youtube\s+and\s+(search(?:\s+for)?|play)\s+(.+)$",
     re.IGNORECASE,
 )
 _FOCUS_RE = re.compile(r"^(?:switch\s+to|focus(?:\s+on)?|bring\s+up)\s+(.+)$", re.IGNORECASE)
-_TYPE_RE = re.compile(r"^type\s+(.+)$", re.IGNORECASE)
+_TYPE_RE = re.compile(r"^(?:type|write)\s+(.+)$", re.IGNORECASE)
+_WRITE_PROMPT_RE = re.compile(r"^(?:me|a|an|about|some|the\s+code)\b", re.IGNORECASE)
 _DESKTOP_GOAL_RE = re.compile(
-    r"\b(?:click|tap|double\s+click|right\s+click|hover|drag|type|write\s+into|press|hotkey|shortcut|"
+    r"\b(?:click|tap|double\s+click|right\s+click|hover|drag|move|shift|nudge|slide|cursor|mouse|pointer|"
+    r"type|write\s+into|press|hotkey|shortcut|"
     r"open|launch|start|close|quit|minimize|maximize|switch|focus|scroll|play|pause|resume|volume|"
     r"mute|unmute|tab|window|screen|desktop|button|link|menu|search|go\s+to|navigate|visit|folder|"
     r"file|app|browser|chrome|edge|youtube|spotify|whatsapp|discord|notepad|screenshot|copy|paste|"
     r"save|undo|submit|select|next\s+song|next\s+track|previous\s+song|prev\s+track|skip\s+song|"
-    r"refresh|reload|go\s+back|louder|quieter)\b",
+    r"refresh|reload|go\s+back|louder|quieter|enable|disable|turn\s+on|turn\s+off|pair|connect|disconnect|toggle)\b",
     re.IGNORECASE,
 )
 _GENERIC_MUSIC_WORDS = frozenset({"music", "some music", "song", "songs", "a song", "something", "my music"})
@@ -246,12 +277,138 @@ _ANTIGRAVITY_FIX_RE = re.compile(
     r"\b(?:integriti|integravity|integrity|anti[- ]?gravity|and\s+the\s+gravity)\b",
     re.IGNORECASE,
 )
+_EDGE_FIX_RE = re.compile(r"\bmicrosoft\s+age\b", re.IGNORECASE)
 _UNMUTE_FIX_RE = re.compile(r"\b(?:un\s+mute|on\s+mute)\b", re.IGNORECASE)
 _REELS_FIX_RE = re.compile(r"\b(?:reals|riels)\b", re.IGNORECASE)
+_PLAY_MEDIA_RE = re.compile(
+    r"^play(?:\s+the)?\s+(.+?)(?:\s+on\s+(youtube|spotify))?$",
+    re.IGNORECASE,
+)
+_STEP_VERB_START_RE = re.compile(
+    r"^(?:open|launch|start|go\s+to|navigate\s+to|visit|minimize|maximize|close|"
+    r"switch\s+to|focus|bring\s+up|play|pause|resume|search|google|type|write|"
+    r"click|press|tap|hit|select|scroll|move|shift|nudge|slide|unmute|mute|volume|"
+    r"louder|quieter|next|previous|prev|reopen|fullscreen|exit\s+fullscreen|zoom|reset\s+zoom|"
+    r"copy|cut|paste|save|undo|redo|bold|snap|find|rewind|skip|wait|turn\s+on|turn\s+off)\b",
+    re.IGNORECASE,
+)
+_STEP_SPLIT_RE = re.compile(
+    r"\s*(?:;\s*|,\s*(?:and\s+then|after\s+that|then|next|finally|and)\s+|"
+    r"\s+(?:and\s+then|after\s+that|then)\s+|\b(?:next|finally),\s+|"
+    r"(?:^|\s)\d{1,3}\.\s+|,\s+|\s+and\s+)\s*",
+    re.IGNORECASE,
+)
+_CONFIRM_DENY_RE = re.compile(
+    r"\b(?:no|nah|nope|don'?t|do\s+not|cancel|decline|deny|stop|abort|reject|never\s+mind|skip)\b",
+    re.IGNORECASE,
+)
+_CONFIRM_ALLOW_RE = re.compile(
+    r"\b(?:yes|yeah|yep|yup|sure|ok|okay|alright|allow|approve|confirm|go\s+ahead|do\s+it|proceed|continue|resume|accept|grant)\b",
+    re.IGNORECASE,
+)
+_STUTTER_RE = re.compile(r"\b([a-z0-9']+)\s+\1\b", re.IGNORECASE)
+_MID_FILLER_RE = re.compile(r"\b(?:uh+|um+|er+|erm+|hmm+)\b[,\s]*", re.IGNORECASE)
+_SPLIT_BRAND_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\byou\s+tube\b", re.IGNORECASE), "YouTube"),
+    (re.compile(r"\binsta\s+gram\b", re.IGNORECASE), "Instagram"),
+    (re.compile(r"\bwhats\s+app\b", re.IGNORECASE), "WhatsApp"),
+    (re.compile(r"\bspot\s+ify\b", re.IGNORECASE), "Spotify"),
+    (re.compile(r"\bsky\s+dive\b", re.IGNORECASE), "Skydive"),
+    (re.compile(r"\bnote\s+pad\b", re.IGNORECASE), "Notepad"),
+    (re.compile(r"\bour\s+peep\b", re.IGNORECASE), "our Pip"),
+)
+
+
+def parse_voice_confirm_decision(text: str) -> bool | None:
+    """Parse spoken Allow/Decline reply; deny keywords always take safety precedence."""
+    clean = (text or "").strip()
+    if not clean:
+        return None
+    if _CONFIRM_DENY_RE.search(clean):
+        return False
+    if _CONFIRM_ALLOW_RE.search(clean):
+        return True
+    return None
+_YT_VIDEO_ID_RE = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})"')
+
+
+def _resolve_youtube_watch_url(query: str) -> str:
+    """Resolve top YouTube videoId for direct autoplay, falling back to search URL."""
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+    if httpx is None:
+        return search_url
+    try:
+        resp = httpx.get(
+            search_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=2.5,
+            follow_redirects=True,
+        )
+        if resp.status_code == 200:
+            m = _YT_VIDEO_ID_RE.search(resp.text)
+            if m:
+                return f"https://www.youtube.com/watch?v={m.group(1)}"
+    except Exception:
+        pass
+    return search_url
+
+
+def _split_multi_steps(goal: str) -> list[str]:
+    """Split a multi-task sentence into ordered sub-tasks without breaking phrases like 'rock and roll'."""
+    clean = _strip_conversational_filler(_normalize_transcript((goal or "").strip()))
+    if not clean:
+        return []
+    if (
+        _KEEP_TAB_CLOSE_OTHERS_RE.match(clean)
+        or _IG_REELS_COMPOUND_RE.match(clean)
+        or _YT_SHORTS_COMPOUND_RE.match(clean)
+        or _SPOTIFY_PLAY_RE.match(clean)
+        or _YT_OPEN_AND_RE.match(clean)
+    ):
+        return [clean]
+    raw_parts = [p.strip() for p in _STEP_SPLIT_RE.split(clean) if p.strip()]
+    if len(raw_parts) < 2:
+        return [clean]
+    steps: list[str] = []
+    prev_was_open = False
+    for raw_p in raw_parts:
+        p = _strip_conversational_filler(_normalize_transcript(raw_p))
+        if not p:
+            continue
+        p_low = p.lower()
+        if prev_was_open and p_low in _SAFE_SITES:
+            p = f"open {p}"
+        elif steps and not _STEP_VERB_START_RE.match(p):
+            steps[-1] = f"{steps[-1]} and {p}"
+            continue
+        # Avoid opening YouTube home tab right before autoplaying a YouTube watch URL.
+        if (
+            steps
+            and re.fullmatch(r"(?:open|launch|go\s+to|visit)\s+youtube", steps[-1].lower())
+            and _PLAY_MEDIA_RE.match(p)
+            and "spotify" not in p.lower()
+        ):
+            steps.pop()
+        # Merge "open youtube, search <q>" or "open spotify, search <q>" into a single instant site search.
+        m_sub_search = re.match(r"^search(?:\s+for)?\s+(.+)$", p, re.IGNORECASE)
+        if m_sub_search and " on " not in p_low and steps:
+            prev_low = steps[-1].lower()
+            q_sub = _strip_conversational_filler(m_sub_search.group(1))
+            if q_sub and re.fullmatch(r"(?:open|launch|go\s+to|visit)\s+youtube", prev_low):
+                steps[-1] = f"open youtube and search {q_sub}"
+                prev_was_open = False
+                continue
+            if q_sub and re.fullmatch(r"(?:open|launch|go\s+to|visit)\s+spotify", prev_low):
+                steps[-1] = f"search {q_sub} on spotify"
+                prev_was_open = False
+                continue
+        steps.append(p)
+        prev_was_open = bool(_OPEN_RE.match(p))
+    return steps[:100]
 
 
 def _normalize_transcript(text: str) -> str:
-    """Repair common Whisper mishearings before display and command routing."""
+    """Repair common ASR mishearings, stutters, and mid-sentence fillers locally."""
     raw = (text or "").strip()
     if not raw:
         return ""
@@ -259,6 +416,15 @@ def _normalize_transcript(text: str) -> str:
     # Bare "scrolls" / "scrolls." -> "scroll"
     if re.fullmatch(r"scrolls[.!?]*", out, re.IGNORECASE):
         return "scroll"
+    out = _MID_FILLER_RE.sub(" ", out)
+    out = _STUTTER_RE.sub(r"\1", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    for pat, repl in _SPLIT_BRAND_FIXES:
+        out = pat.sub(repl, out)
+    out = _WAKE_PIP_FIX_RE.sub(lambda m: f"{m.group(1)} Pip", out)
+    if _CMD_VERB_RE.search(out):
+        out = re.sub(r"\bpeep\b", "Pip", out, flags=re.IGNORECASE)
+    out = _EDGE_FIX_RE.sub("Microsoft Edge", out)
     word_count = len(out.split())
     if _CMD_VERB_RE.search(out) or word_count <= 3:
         out = _ANTIGRAVITY_FIX_RE.sub("Antigravity", out)
@@ -294,14 +460,294 @@ def _is_browser_window(win: WindowInfo | None) -> bool:
     return win.process_name.strip().lower() in _BROWSER_PROCESSES
 
 
+_CURSOR_MOVE_PREFIX_RE = re.compile(
+    r"^(?:move|shift|nudge|slide|put)\s+(?:your\s+|the\s+|my\s+)?(?:cursor|mouse|pointer|it)\b(.*)$",
+    re.IGNORECASE,
+)
+_CURSOR_DIR_RE = re.compile(
+    r"\b(?P<dir>top[\s-]+left|top[\s-]+right|bottom[\s-]+left|bottom[\s-]+right|left|right|up|down|top|bottom|center|middle|away|side)\b",
+    re.IGNORECASE,
+)
+_CURSOR_PX_RE = re.compile(r"\b(\d{1,4})\s*(?:px|pixels?)?\b", re.IGNORECASE)
+_IDENTITY_Q_RE = re.compile(
+    r"^(?:(?:hey|hi|hello|yo)\b[,\s]*)*"
+    r"(?:what(?:'s|\s+is)\s+your\s+name|who\s+are\s+you|what\s+model|which\s+model|"
+    r"what\s+ai|are\s+you\s+(?:running|cheating|local|an?\s+ai)|how\s+are\s+you|"
+    r"what\s+can\s+you\s+do|say\s+hi|hi|hello|hey|good\s+(?:morning|afternoon|evening))\b",
+    re.IGNORECASE,
+)
+_NEEDS_WEB_SEARCH_RE = re.compile(
+    r"\b(?:price|cost|weather|news|score|latest|today|yesterday|tomorrow|current|rate|convert|exchange|"
+    r"who\s+won|search\s+online|look\s+up|find\s+out|shortcut\s+for|hotkey\s+for|windows\s+11|windows\s+10)\b",
+    re.IGNORECASE,
+)
+_LIVE_VOLATILE_RE = re.compile(
+    r"\b(?:price|cost|weather|news|score|latest|today|yesterday|tomorrow|rate|convert|exchange|who\s+won)\b",
+    re.IGNORECASE,
+)
+_LEARN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "safe_uri": {"type": "string"},
+        "hint": {"type": "string"},
+        "answer": {"type": "string"},
+    },
+    "required": ["safe_uri", "hint", "answer"],
+}
+_SAFE_LEARN_URI_RE = re.compile(r"^(?:ms-settings:[a-z0-9-]+|https://[a-z0-9.-]+(?:/[^\s]*)?)$", re.IGNORECASE)
+_REPEAT_CMD_RE = re.compile(
+    r"^(?:repeat(?:\s+that|\s+again)?|do\s+(?:that|it)\s+again|try\s+again|again)$",
+    re.IGNORECASE,
+)
+_WINDOWS_SETTINGS_URIS: dict[str, str] = {
+    "wifi": "ms-settings:network-wifi",
+    "wi-fi": "ms-settings:network-wifi",
+    "bluetooth": "ms-settings:bluetooth",
+    "display": "ms-settings:display",
+    "brightness": "ms-settings:display",
+    "sound": "ms-settings:sound",
+    "audio": "ms-settings:sound",
+    "volume mixer": "ms-settings:apps-volume",
+    "dark mode": "ms-settings:colors",
+    "colors": "ms-settings:colors",
+    "battery": "ms-settings:batterysaver",
+    "power": "ms-settings:powersleep",
+    "storage": "ms-settings:storagepolicies",
+    "windows update": "ms-settings:windowsupdate",
+    "updates": "ms-settings:windowsupdate",
+    "installed apps": "ms-settings:appsfeatures",
+    "notifications": "ms-settings:notifications",
+    "privacy": "ms-settings:privacy",
+    "taskbar": "ms-settings:taskbar",
+    "wallpaper": "ms-settings:personalization-background",
+    "hotspot": "ms-settings:network-mobilehotspot",
+    "vpn": "ms-settings:network-vpn",
+    "keyboard": "ms-settings:keyboard",
+    "mouse": "ms-settings:mousetouchpad",
+    "startup apps": "ms-settings:startupapps",
+    "about pc": "ms-settings:about",
+}
+_SETTINGS_OPEN_RE = re.compile(
+    r"^(?:open|launch|go\s+to|show)\s+(?:the\s+)?(.+?)(?:\s+settings)?$",
+    re.IGNORECASE,
+)
+_SITE_SEARCH_URLS: dict[str, str] = {
+    "youtube": "https://www.youtube.com/results?search_query={q}",
+    "google": "https://www.google.com/search?q={q}",
+    "amazon": "https://www.amazon.com/s?k={q}",
+    "github": "https://github.com/search?q={q}",
+    "wikipedia": "https://en.wikipedia.org/wiki/Special:Search?search={q}",
+    "reddit": "https://www.reddit.com/search/?q={q}",
+    "spotify": "spotify:search:{q}",
+}
+_SITE_SEARCH_ON_RE = re.compile(
+    r"^search(?:\s+for)?\s+(.+?)\s+on\s+(youtube|google|amazon|github|wikipedia|reddit|spotify)$",
+    re.IGNORECASE,
+)
+_SITE_SEARCH_FOR_RE = re.compile(
+    r"^search\s+(youtube|google|amazon|github|wikipedia|reddit|spotify)\s+(?:for\s+)?(.+)$",
+    re.IGNORECASE,
+)
+_TYPE_AND_ENTER_RE = re.compile(
+    r"^(?:type|write)\s+(.+?)(?:,?\s+(?:and\s+)?(?:then\s+)?(?:press|hit)\s+enter)$",
+    re.IGNORECASE,
+)
+_SAFE_SINGLE_KEYS: dict[str, tuple[str, str]] = {
+    "press space": ("space", "Pressed Space"),
+    "hit space": ("space", "Pressed Space"),
+    "spacebar": ("space", "Pressed Space"),
+    "press tab": ("tab", "Pressed Tab"),
+    "hit tab": ("tab", "Pressed Tab"),
+    "press backspace": ("backspace", "Pressed Backspace"),
+    "hit backspace": ("backspace", "Pressed Backspace"),
+    "press up": ("up", "Pressed Up"),
+    "press down": ("down", "Pressed Down"),
+    "press left": ("left", "Pressed Left"),
+    "press right": ("right", "Pressed Right"),
+    "page down": ("pagedown", "Paged down"),
+    "press page down": ("pagedown", "Paged down"),
+    "page up": ("pageup", "Paged up"),
+    "press page up": ("pageup", "Paged up"),
+    "press f5": ("f5", "Pressed F5"),
+}
+
+
+def _match_windows_setting(text: str) -> tuple[str, str] | None:
+    m = _SETTINGS_OPEN_RE.match((text or "").strip())
+    if not m:
+        return None
+    raw_key = re.sub(r"\s+settings$", "", m.group(1).strip(), flags=re.IGNORECASE).strip().lower()
+    uri = _WINDOWS_SETTINGS_URIS.get(raw_key)
+    if uri is None:
+        return None
+    # Require explicit "settings" suffix for generic words like "mouse"/"keyboard"/"sound"/"display"/"colors".
+    has_suffix = m.group(0).lower().endswith("settings")
+    if has_suffix or raw_key in ("wifi", "wi-fi", "bluetooth", "windows update", "installed apps", "startup apps", "volume mixer", "about pc"):
+        return (raw_key, uri)
+    return None
+_FORGET_MEMORY_RE = re.compile(r"^(?:forget(?:\s+about|\s+how\s+to)?|unlearn)\s+(.+)$", re.IGNORECASE)
+_CLEAR_MEMORY_RE = re.compile(
+    r"^(?:clear|wipe|reset)\s+(?:your\s+)?(?:learned\s+)?(?:memory|skills)$|^forget\s+everything(?:\s+you\s+learned)?$",
+    re.IGNORECASE,
+)
+_MEMORY_STATUS_RE = re.compile(
+    r"^(?:how\s+much\s+memory|what\s+have\s+you\s+learned|memory\s+status|learned\s+skills)$",
+    re.IGNORECASE,
+)
+_SET_OFFLINE_RE = re.compile(
+    r"^(?:switch\s+to\s+|enable\s+|turn\s+on\s+|go\s+)?offline(?:\s+mode)?$",
+    re.IGNORECASE,
+)
+_SET_LOCAL_RE = re.compile(
+    r"^(?:switch\s+to\s+|use\s+)?(?:local(?:\s+qwen)?|qwen)(?:\s+mode)?$",
+    re.IGNORECASE,
+)
+_SET_SMART_RE = re.compile(
+    r"^(?:switch\s+to\s+|use\s+|enable\s+)?smart(?:\s+mode)?$",
+    re.IGNORECASE,
+)
+_SET_ONLINE_ONLY_RE = re.compile(
+    r"^(?:switch\s+to\s+|use\s+|go\s+)?(?:online|helium)(?:\s+mode)?$",
+    re.IGNORECASE,
+)
+_SET_AGY_RE = re.compile(
+    r"^(?:switch\s+to\s+|use\s+|go\s+)?(?:antigravity|auto)(?:\s+mode)?$",
+    re.IGNORECASE,
+)
+_SET_PIP_LITE_RE = re.compile(
+    r"^(?:switch\s+to\s+|use\s+|enable\s+|turn\s+on\s+)?(?:pip\s+lite|lite(?:\s+mode)?|snapshot(?:\s+mode|\s+trick)?)$",
+    re.IGNORECASE,
+)
+_SET_PIP_LIVE_RE = re.compile(
+    r"^(?:switch\s+to\s+|use\s+|enable\s+|turn\s+on\s+)?(?:pip\s+live|full\s+pip|normal\s+pip|live\s+screen(?:\s+mode)?|live\s+mode)$",
+    re.IGNORECASE,
+)
+_VALID_PIP_PROFILES = frozenset({"live", "lite"})
+_FIND_ON_PAGE_RE = re.compile(
+    r"^find(?:\s+on\s+page)?\s+(.+)$",
+    re.IGNORECASE,
+)
+_QUICK_FOLDERS: dict[str, str] = {
+    "downloads": "Downloads",
+    "downloads folder": "Downloads",
+    "desktop": "Desktop",
+    "desktop folder": "Desktop",
+    "documents": "Documents",
+    "documents folder": "Documents",
+}
+_QUICK_FOLDER_OPEN_RE = re.compile(
+    r"^(?:open|show|go\s+to)\s+(?:my\s+|the\s+)?(downloads|desktop|documents)(?:\s+folder)?$",
+    re.IGNORECASE,
+)
+_MODEL_STATUS_RE = re.compile(
+    r"^(?:what|which)\s+(?:model|ai|mode)\s+(?:are\s+you\s+(?:using|running(?:\s+on)?|in)|is\s+active)\??$",
+    re.IGNORECASE,
+)
+_SCREEN_VISION_Q_RE = re.compile(
+    r"\b(?:on\s+my\s+screen|see\s+(?:my|the)\s+screen|what(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen|"
+    r"look\s+at\s+(?:my|the)\s+screen|describe\s+(?:my|the)\s+screen|read\s+(?:my|the)\s+screen|"
+    r"what\s+do\s+you\s+see)\b",
+    re.IGNORECASE,
+)
+_VALID_ROUTING_PREFS = frozenset({"auto", "smart", "online", "offline", "local"})
+
+
+def _parse_cursor_move(text: str) -> tuple[str, int] | None:
+    m = _CURSOR_MOVE_PREFIX_RE.match((text or "").strip())
+    if not m:
+        return None
+    tail = m.group(1).strip()
+    low = tail.lower()
+    if any(tok in low for tok in ("off the video", "off the reel", "off video", "off reel", "out of the way", "away")):
+        return ("side", 0)
+    # Ignore "from the top of the reels to the right" source phrase when picking target direction.
+    if " to " in low:
+        target_part = tail.split(" to ", 1)[-1]
+        m_dir = _CURSOR_DIR_RE.search(target_part) or _CURSOR_DIR_RE.search(tail)
+    else:
+        m_dir = _CURSOR_DIR_RE.search(tail)
+    if not m_dir:
+        return None
+    direction = re.sub(r"[\s-]+", "_", m_dir.group("dir").lower())
+    m_px = _CURSOR_PX_RE.search(tail)
+    if m_px:
+        dist = max(20, min(1200, int(m_px.group(1))))
+    elif "tiny" in low:
+        dist = 60
+    elif any(tok in low for tok in ("little", "bit", "slightly")):
+        dist = 110
+    elif any(tok in low for tok in ("lot", "way", "far", "more")):
+        dist = 360
+    else:
+        dist = 180
+    return (direction, dist)
+
+
+def _move_cursor_relative(spec: tuple[str, int], driver: Any) -> str:
+    direction, dist = spec
+    cur = win32_input.get_cursor_pos() if sys.platform == "win32" else None
+    top = _top_desktop_window(driver)
+    if sys.platform == "win32":
+        vx, vy, vw, vh = win32_input.virtual_desktop_bounds()
+        if vw <= 0 or vh <= 0:
+            vx, vy, vw, vh = 0, 0, 1920, 1080
+    else:
+        vx, vy, vw, vh = 0, 0, 1920, 1080
+    cx, cy = cur if cur is not None else (
+        top.rect.center if (top is not None and top.rect.right > top.rect.left) else (vx + vw // 2, vy + vh // 2)
+    )
+    ref = top.rect if (top is not None and top.rect.right > top.rect.left and top.rect.bottom > top.rect.top) else Rect(vx, vy, vx + vw, vy + vh)
+    if direction == "left":
+        nx, ny = cx - dist, cy
+    elif direction == "right":
+        nx, ny = cx + dist, cy
+    elif direction in ("up", "top"):
+        nx, ny = cx, cy - dist
+    elif direction in ("down", "bottom"):
+        nx, ny = cx, cy + dist
+    elif direction == "side":
+        nx, ny = max(ref.left + 20, ref.right - 60), cy
+    elif direction == "top_left":
+        nx, ny = ref.left + 40, ref.top + 40
+    elif direction == "top_right":
+        nx, ny = max(ref.left + 40, ref.right - 60), ref.top + 40
+    elif direction == "bottom_left":
+        nx, ny = ref.left + 40, max(ref.top + 40, ref.bottom - 60)
+    elif direction == "bottom_right":
+        nx, ny = max(ref.left + 40, ref.right - 60), max(ref.top + 40, ref.bottom - 60)
+    else:
+        nx, ny = ref.center
+
+    # Keep safely inside virtual desktop and away from (0..6, 0..6) corner failsafe.
+    nx = max(vx + 8, min(vx + vw - 8, int(nx)))
+    ny = max(vy + 8, min(vy + vh - 8, int(ny)))
+    if 0 <= nx <= 6 and 0 <= ny <= 6:
+        nx = 10
+    driver.execute(Action(type="hover", x=nx, y=ny), [])
+    nice = direction.replace("_", " ")
+    if dist > 0:
+        return f"Done — moved cursor {nice}."
+    return f"Done — moved cursor to the {nice}."
+
+
 def _scroll_viewport_center(driver: Any, direction: str, amount: int = 6) -> None:
+    """Scroll in place when cursor is already inside the active window so Reels aren't interrupted."""
     _focus_target_desktop(driver)
     top = _top_desktop_window(driver)
     if top is not None and top.rect.right > top.rect.left and top.rect.bottom > top.rect.top:
-        cx, cy = top.rect.center
-        cx = max(top.rect.left + 8, min(top.rect.right - 8, cx))
-        cy = max(top.rect.top + 8, min(top.rect.bottom - 8, cy))
-        driver.execute(Action(type="scroll", direction=direction, amount=amount, x=cx, y=cy), [])
+        cur = win32_input.get_cursor_pos() if sys.platform == "win32" else None
+        if cur is not None:
+            px, py = cur
+            if (
+                top.rect.left + 12 <= px <= top.rect.right - 12
+                and top.rect.top + 12 <= py <= top.rect.bottom - 12
+            ):
+                driver.execute(Action(type="scroll", direction=direction, amount=amount), [])
+                return
+        # Cursor is outside the active window: place on quiet right edge margin, never video center.
+        edge_x = max(top.rect.left + 16, top.rect.right - 90)
+        edge_y = max(top.rect.top + 16, min(top.rect.bottom - 16, (top.rect.top + top.rect.bottom) // 2))
+        driver.execute(Action(type="scroll", direction=direction, amount=amount, x=edge_x, y=edge_y), [])
         return
     driver.execute(Action(type="scroll", direction=direction, amount=amount), [])
 
@@ -354,11 +800,22 @@ def _find_and_click_label(label: str, driver: Any, shield: Any = None) -> tuple[
     except Exception:
         pass
     match: tuple[str, Rect] | None = None
-    try:
-        els = win32_uia.extract_interactive_elements(top.hwnd, max_nodes=40, max_seconds=0.10)
-        match = _match_uia_element(els, label)
-    except Exception:
-        match = None
+    live_cache = getattr(driver, "_live_cache", None)
+    if live_cache is not None:
+        try:
+            snap = live_cache.get_fresh(top.hwnd, top.title, top.rect, max_age=3.0)
+            if snap is not None:
+                match = _match_uia_element(snap.elements, label)
+                if match is None and snap.ocr_words:
+                    match = win32_ocr.find_text_match(snap.ocr_words, label)
+        except Exception:
+            match = None
+    if match is None:
+        try:
+            els = win32_uia.extract_interactive_elements(top.hwnd, max_nodes=40, max_seconds=0.10)
+            match = _match_uia_element(els, label)
+        except Exception:
+            match = None
     if match is None and top.rect.right > top.rect.left and top.rect.bottom > top.rect.top:
         try:
             match = win32_ocr.find_text_in_window(top.rect, label)
@@ -535,7 +992,10 @@ def _try_instant_clause(
     last_target: list[str] | None = None,
     shield: Any = None,
 ) -> str | None:
-    text = _normalize_transcript(_strip_conversational_filler(clause))
+    raw_clause = _normalize_transcript((clause or "").strip())
+    if _WAKE_ONLY_RE.match(raw_clause):
+        return "Hey! I'm Pip — listening. What do you need?"
+    text = _normalize_transcript(_strip_conversational_filler(raw_clause))
     if not text:
         return None
     low_full = text.lower()
@@ -565,8 +1025,13 @@ def _try_instant_clause(
     # Compound fast-path: Open YouTube and search/play <query>
     m_yt_open = _YT_OPEN_AND_RE.match(text)
     if m_yt_open:
-        query = _strip_conversational_filler(m_yt_open.group(1))
+        verb = (m_yt_open.group(1) or "").strip().lower()
+        query = _strip_conversational_filler(m_yt_open.group(2))
         if query:
+            if verb == "play":
+                watch_url = _resolve_youtube_watch_url(query)
+                _open_uri_safe(watch_url, driver)
+                return f"Done — playing “{query}” on YouTube."
             _open_uri_safe(f"https://www.youtube.com/results?search_query={quote_plus(query)}", driver)
             return f"Done — I opened YouTube search for “{query}”. What would you like me to do next?"
 
@@ -580,6 +1045,30 @@ def _try_instant_clause(
     if low_full in ("previous song", "previous track", "last song", "prev track"):
         driver.execute(Action(type="hotkey", keys=["media_prev"]), [])
         return "Done — went back to the previous track."
+    if low_full in ("mute tab", "unmute tab", "toggle tab mute"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "m"]), [])
+        return "Done — toggled tab mute."
+    if low_full in ("open comments", "show comments", "comments"):
+        clicked = _find_and_click_label("Comments", driver, shield=shield)
+        if clicked is not None:
+            return f"Done — clicked {clicked[0]}."
+        return None
+    if low_full in ("like", "like this", "like video", "like reel"):
+        clicked = _find_and_click_label("Like", driver, shield=shield)
+        if clicked is not None:
+            return f"Done — clicked {clicked[0]}."
+        return None
+    if low_full in ("subscribe",):
+        clicked = _find_and_click_label("Subscribe", driver, shield=shield)
+        if clicked is not None:
+            return f"Done — clicked {clicked[0]}."
+        return None
+    if low_full in ("share", "share this", "share video"):
+        clicked = _find_and_click_label("Share", driver, shield=shield)
+        if clicked is not None:
+            return f"Done — clicked {clicked[0]}."
+        return None
     if low_full in _SYSTEM_MUTE_CMDS:
         driver.execute(Action(type="hotkey", keys=["volume_mute"]), [])
         return "Done — toggled system mute."
@@ -680,6 +1169,69 @@ def _try_instant_clause(
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["alt", "left"]), [])
         return "Done — went back."
+    if low_full in ("go forward", "forward"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["alt", "right"]), [])
+        return "Done — went forward."
+    if low_full in ("snap left", "snap window left", "split screen left"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["win", "left"]), [])
+        return "Done — snapped window left."
+    if low_full in ("snap right", "snap window right", "split screen right"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["win", "right"]), [])
+        return "Done — snapped window right."
+    if low_full in ("focus address bar", "address bar", "url bar"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "l"]), [])
+        return "Done — focused the address bar."
+    if low_full in ("reset zoom",):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "0"]), [])
+        return "Done — reset zoom."
+    if low_full in ("open downloads", "downloads tab"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "j"]), [])
+        return "Done — opened downloads."
+    if low_full in ("open history", "browser history"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "h"]), [])
+        return "Done — opened history."
+    if low_full in ("open bookmarks", "bookmarks"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "shift", "o"]), [])
+        return "Done — opened bookmarks."
+    m_find = _FIND_ON_PAGE_RE.match(text)
+    if m_find:
+        query = m_find.group(1).strip()
+        is_explicit = low_full.startswith("find on page ")
+        if query and (is_explicit or not re.match(r"^(?:out|me|how|why|what|who|where|when|a\s+way)\b", query, re.IGNORECASE)):
+            _focus_target_desktop(driver)
+            driver.execute(Action(type="hotkey", keys=["ctrl", "f"]), [])
+            time.sleep(0.04)
+            driver.execute(Action(type="type", text=query), [])
+            driver.execute(Action(type="hotkey", keys=["enter"]), [])
+            return f"Done — finding “{query}” on page."
+    if low_full in ("skip forward", "forward 10 seconds", "skip 10 seconds", "fast forward"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["l"]), [])
+        return "Done — skipped forward 10 seconds."
+    if low_full in ("rewind", "back 10 seconds", "rewind 10 seconds", "skip back"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["j"]), [])
+        return "Done — rewound 10 seconds."
+    if low_full in ("captions", "subtitles", "toggle captions", "turn on captions", "turn off captions"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["c"]), [])
+        return "Done — toggled captions."
+    if low_full in ("theater mode", "theatre mode"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["t"]), [])
+        return "Done — toggled theater mode."
+    if low_full in ("miniplayer", "mini player"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["i"]), [])
+        return "Done — toggled miniplayer."
     if low_full in _SCROLL_DOWN_CMDS:
         _scroll_viewport_center(driver, "down", amount=6)
         return "Done — scrolled down."
@@ -694,6 +1246,9 @@ def _try_instant_clause(
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "end"]), [])
         return "Done — scrolled to bottom."
+    move_spec = _parse_cursor_move(text)
+    if move_spec is not None:
+        return _move_cursor_relative(move_spec, driver)
     if low_full in ("select all",):
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "a"]), [])
@@ -721,6 +1276,11 @@ def _try_instant_clause(
     if low_full in ("switch window", "next window", "alt tab"):
         driver.execute(Action(type="hotkey", keys=["alt", "tab"]), [])
         return "Done — switched window."
+    if low_full in _SAFE_SINGLE_KEYS:
+        vk_name, label = _SAFE_SINGLE_KEYS[low_full]
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=[vk_name]), [])
+        return f"Done — {label}."
     m_click = _CLICK_LABEL_RE.match(text)
     if m_click:
         label = _strip_conversational_filler(m_click.group(1))
@@ -736,6 +1296,10 @@ def _try_instant_clause(
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "c"]), [])
         return "Done — copied."
+    if low_full == "cut":
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "x"]), [])
+        return "Done — cut."
     if low_full == "paste":
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "v"]), [])
@@ -744,10 +1308,30 @@ def _try_instant_clause(
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "z"]), [])
         return "Done — undone."
+    if low_full == "redo":
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "y"]), [])
+        return "Done — redone."
+    if low_full in ("new file", "new document"):
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "n"]), [])
+        return "Done — created a new file."
+    if low_full == "bold":
+        _focus_target_desktop(driver)
+        driver.execute(Action(type="hotkey", keys=["ctrl", "b"]), [])
+        return "Done — toggled bold."
     if low_full in ("save",):
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "s"]), [])
         return "Done — saved."
+    m_folder = _QUICK_FOLDER_OPEN_RE.match(text)
+    if m_folder:
+        folder_key = m_folder.group(1).lower()
+        sub = _QUICK_FOLDERS.get(folder_key)
+        if sub:
+            folder_path = os.path.expanduser(f"~/{sub}")
+            driver.execute(Action(type="open_app", app=f'explorer.exe "{folder_path}"'), [])
+            return f"Done — opened {sub} folder."
 
     m_focus = _FOCUS_RE.match(text)
     if m_focus:
@@ -756,20 +1340,90 @@ def _try_instant_clause(
             driver.execute(Action(type="focus_window", window_title=win_name), [])
             return f"Done — switched to {win_name}."
 
+    m_type_enter = _TYPE_AND_ENTER_RE.match(text)
+    if m_type_enter:
+        payload = m_type_enter.group(1).strip()
+        if payload and not (low_full.startswith("write ") and _WRITE_PROMPT_RE.match(payload)):
+            _focus_target_desktop(driver)
+            driver.execute(Action(type="type", text=payload), [])
+            driver.execute(Action(type="hotkey", keys=["enter"]), [])
+            return f"Done — typed “{payload}” and pressed Enter."
+
     m_type = _TYPE_RE.match(text)
     if m_type:
         payload = m_type.group(1).strip()
-        if payload:
+        if payload and not (low_full.startswith("write ") and _WRITE_PROMPT_RE.match(payload)):
             _focus_target_desktop(driver)
             driver.execute(Action(type="type", text=payload), [])
             return f"Done — typed “{payload}”."
 
+    m_site_on = _SITE_SEARCH_ON_RE.match(text)
+    if m_site_on:
+        query, site = m_site_on.group(1).strip(), m_site_on.group(2).lower()
+        if query and site in _SITE_SEARCH_URLS:
+            _open_uri_safe(_SITE_SEARCH_URLS[site].format(q=quote_plus(query)), driver)
+            return f"Done — searching {site.title()} for “{query}”."
+
+    m_site_for = _SITE_SEARCH_FOR_RE.match(text)
+    if m_site_for:
+        site, query = m_site_for.group(1).lower(), m_site_for.group(2).strip()
+        if query and site in _SITE_SEARCH_URLS:
+            _open_uri_safe(_SITE_SEARCH_URLS[site].format(q=quote_plus(query)), driver)
+            return f"Done — searching {site.title()} for “{query}”."
+
+    setting_hit = _match_windows_setting(text)
+    if setting_hit is not None:
+        s_name, s_uri = setting_hit
+        _open_uri_safe(s_uri, driver)
+        return f"Done — opened {s_name} settings."
+
     m_yt = _SEARCH_YT_RE.match(text)
-    if m_yt and ("youtube" in text.lower() or text.lower().startswith("search youtube")):
+    if m_yt and text.lower().startswith("search youtube"):
         query = m_yt.group(1).strip()
         if query:
             _open_uri_safe(f"https://www.youtube.com/results?search_query={quote_plus(query)}", driver)
             return f"Done — I opened YouTube search for “{query}”. What would you like me to do next?"
+
+    if low_full in ("play", "play this", "play it", "play video", "play song"):
+        _focus_target_desktop(driver)
+        if _is_browser_window(_top_desktop_window(driver)):
+            driver.execute(Action(type="hotkey", keys=["k"]), [])
+        else:
+            driver.execute(Action(type="hotkey", keys=["media_play_pause"]), [])
+        return "Done — toggled playback."
+
+    m_play = _PLAY_MEDIA_RE.match(text)
+    if m_play:
+        query = _strip_conversational_filler(m_play.group(1) or "")
+        platform = (m_play.group(2) or "").strip().lower()
+        q_low = query.lower()
+        if query and q_low not in _GENERIC_MUSIC_WORDS and q_low not in ("this", "it", "video", "song"):
+            top_win = _top_desktop_window(driver)
+            on_spotify = bool(
+                platform == "spotify"
+                or (
+                    not platform
+                    and top_win is not None
+                    and (
+                        (top_win.process_name or "").strip().lower() == "spotify.exe"
+                        or "spotify" in (top_win.title or "").lower()
+                    )
+                )
+            )
+            if on_spotify:
+                if top_win is not None and (top_win.process_name or "").strip().lower() == "spotify.exe":
+                    _focus_target_desktop(driver)
+                    driver.execute(Action(type="hotkey", keys=["ctrl", "k"]), [])
+                    time.sleep(0.25)
+                    driver.execute(Action(type="type", text=query), [])
+                    time.sleep(0.55)
+                    driver.execute(Action(type="hotkey", keys=["enter"]), [])
+                else:
+                    _open_uri_safe(f"spotify:search:{quote_plus(query)}", driver)
+                return f"Done — playing “{query}” on Spotify."
+            watch_url = _resolve_youtube_watch_url(query)
+            _open_uri_safe(watch_url, driver)
+            return f"Done — playing “{query}” on YouTube."
 
     m_web = _SEARCH_WEB_RE.match(text)
     if m_web:
@@ -836,23 +1490,41 @@ def _is_chainable_clause(clause: str) -> bool:
         or _OPEN_RE.match(text)
         or _CLICK_LABEL_RE.match(text)
         or _VIDEO_MUTE_RE.match(text)
+        or _parse_cursor_move(text) is not None
+        or _match_windows_setting(text) is not None
+        or _SITE_SEARCH_ON_RE.match(text) is not None
+        or _SITE_SEARCH_FOR_RE.match(text) is not None
     ):
         return True
     if (
         low in _SCROLL_DOWN_CMDS
         or low in _SCROLL_UP_CMDS
         or low in _SYSTEM_MUTE_CMDS
+        or low in _SAFE_SINGLE_KEYS
         or low in (
             "play music", "resume music", "pause", "pause music", "play pause", "resume",
             "next song", "next track", "skip song", "skip track",
             "previous song", "previous track", "last song", "prev track",
             "mute", "unmute", "toggle mute", "volume up", "volume down",
             "show desktop", "go to desktop", "minimize all", "new tab", "close tab",
-            "close window", "refresh", "reload", "go back", "scroll to top", "scroll to bottom",
+            "close window", "refresh", "reload", "go back", "go forward", "forward",
+            "snap left", "snap window left", "split screen left",
+            "snap right", "snap window right", "split screen right",
+            "focus address bar", "address bar", "url bar", "reset zoom",
+            "open downloads", "downloads tab", "open history", "browser history",
+            "open bookmarks", "bookmarks",
+            "skip forward", "forward 10 seconds", "skip 10 seconds", "fast forward",
+            "rewind", "back 10 seconds", "rewind 10 seconds", "skip back",
+            "captions", "subtitles", "toggle captions", "turn on captions", "turn off captions",
+            "theater mode", "theatre mode", "miniplayer", "mini player",
+            "copy", "cut", "paste", "undo", "redo", "new file", "new document", "bold", "save",
+            "scroll to top", "scroll to bottom",
             "select all", "fullscreen", "full screen", "exit fullscreen", "exit full screen",
             "zoom in", "zoom out", "press enter", "hit enter", "enter",
             "press escape", "hit escape", "escape", "switch window", "next window", "alt tab",
         )
+        or _FIND_ON_PAGE_RE.match(text) is not None
+        or _QUICK_FOLDER_OPEN_RE.match(text) is not None
     ):
         return True
     return False
@@ -866,6 +1538,8 @@ def try_instant_action(goal: str, driver: Any, shield: Any = None) -> str | None
 
     # Compound safe window/app/media/click chain (e.g. "minimize Antigravity and then open Edge or maximize that").
     # Never intercept "open notepad and type hi" (kept for AgentController).
+    if _WAKE_ONLY_RE.match(raw):
+        return "Hey! I'm Pip — listening. What do you need?"
     chain_raw = _strip_conversational_filler(raw)
     if (
         _IG_REELS_COMPOUND_RE.match(chain_raw)
@@ -893,9 +1567,26 @@ def try_instant_action(goal: str, driver: Any, shield: Any = None) -> str | None
                 last_target = [""]
                 done_parts: list[str] = []
                 prev_opened = False
+                pre_open_hwnd = 0
                 for p_clean in norm_parts:
                     if prev_opened and _CLICK_LABEL_RE.match(p_clean):
-                        time.sleep(1.2)
+                        waited = 0.0
+                        appeared = False
+                        while waited < 1.0:
+                            try:
+                                if pre_open_hwnd and hasattr(driver, "active_window_info") and driver.active_window_info().hwnd != pre_open_hwnd:
+                                    appeared = True
+                                    break
+                            except Exception:
+                                pass
+                            time.sleep(0.08)
+                            waited += 0.08
+                        if appeared:
+                            time.sleep(0.25)
+                    try:
+                        pre_open_hwnd = int(driver.active_window_info().hwnd or 0) if hasattr(driver, "active_window_info") else 0
+                    except Exception:
+                        pre_open_hwnd = 0
                     res = _try_instant_clause(p_clean, driver, last_target=last_target, shield=shield)
                     if res is None:
                         done_parts = []
@@ -975,11 +1666,46 @@ class _SpeechRunner:
                 pass
 
 
+_SPECULATIVE_APPS = (
+    "youtube", "instagram", "microsoft edge", "edge", "chrome", "notepad",
+    "spotify", "discord", "vs code", "vscode", "settings", "calculator",
+    "file explorer", "whatsapp",
+)
+
+
+def _speculative_focus(goal: str, driver: Any, shield: Any = None) -> None:
+    """Focus an already-open non-blocked target window while the planner is still thinking."""
+    if not isinstance(driver, WindowsDriver) or sys.platform != "win32":
+        return
+    low = (goal or "").lower()
+    for name in _SPECULATIVE_APPS:
+        if re.search(rf"\b{re.escape(name)}\b", low):
+            try:
+                win = win32_uia.find_desktop_window(name)
+                if win is None or not win.hwnd or win32_uia.is_overlay_window(win):
+                    return
+                if shield is not None and shield.is_window_blocked(win) is not None:
+                    return
+                win32_uia.focus_hwnd_reliable(win.hwnd)
+                return
+            except Exception:
+                return
+
+
 class AgentBridgeRuntime:
     """Bridges Companion Island HTTP calls to Open Skydive's full AgentController + safe fast-path."""
 
-    def __init__(self, app_container: Any = None) -> None:
+    def __init__(
+        self,
+        app_container: Any = None,
+        live_cache: LiveScreenCache | None = None,
+        skill_memory: SkillMemory | None = None,
+        on_confirm_hook: Callable[[], None] | None = None,
+    ) -> None:
         self._app = app_container
+        self._live_cache = live_cache
+        self._skill_memory = skill_memory
+        self._on_confirm_hook = on_confirm_hook
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._version = 0
@@ -991,8 +1717,297 @@ class AgentBridgeRuntime:
         self._confirm: dict[str, Any] | None = None
         self._done = False
         self._error = ""
+        self._active_goal = ""
+        self._last_goal = ""
+        self._learned_run_id = -1
+        self._route_mode = "antigravity"
+        self._routing_pref = "auto"
+        self._pip_profile = "live"
+        self._route_note = ""
+        self._prefetched_goal = ""
+        self._prefetched_rid = 0
+        self._prefetched_reply: str | None = None
+        self._prefetched_at = 0.0
         self._chat_cancel = threading.Event()
+        self._queue_cancel = threading.Event()
+        self._timings: deque[dict[str, Any]] = deque(maxlen=20)
         self._http: Any = None
+        if app_container is not None:
+            self._sync_initial_route(app_container)
+
+    def _agy_available(self, app: Any = None) -> bool:
+        target = app if app is not None else self._app
+        agy = getattr(target, "antigravity", None) if target is not None else None
+        if agy is None:
+            return False
+        try:
+            return bool(agy.available())
+        except Exception:
+            return False
+
+    def _is_online(self, force: bool = False) -> bool:
+        conn = getattr(self._app, "connectivity", None) if self._app is not None else None
+        if conn is None:
+            return True
+        try:
+            if not force and hasattr(conn, "cached_online"):
+                return bool(conn.cached_online())
+            return bool(conn.is_online(force=force))
+        except Exception:
+            return True
+
+    def _mark_online(self, online: bool) -> None:
+        conn = getattr(self._app, "connectivity", None) if self._app is not None else None
+        if conn is not None and hasattr(conn, "mark"):
+            try:
+                conn.mark(online)
+            except Exception:
+                pass
+
+    def _persist_config_key(self, app: Any, key: str, value: Any) -> None:
+        cfg_path = getattr(app, "config_path", None)
+        if cfg_path is None:
+            return
+        try:
+            path = Path(cfg_path)
+            if not path.is_file():
+                return
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                raw[key] = value
+                path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    def _persist_routing_pref(self, app: Any, pref: str) -> None:
+        self._persist_config_key(app, "routing_mode", pref)
+
+    def _persist_pip_profile(self, app: Any, profile: str) -> None:
+        self._persist_config_key(app, "pip_profile", profile)
+
+    def _live_screen_active(self) -> bool:
+        lc = self._live_cache
+        if lc is None:
+            return False
+        if hasattr(lc, "is_running"):
+            try:
+                return bool(lc.is_running())
+            except Exception:
+                return False
+        return False
+
+    def set_pip_profile(self, profile: str) -> dict[str, Any]:
+        """Switch between 'live' (Pip real-time live screen engine) and 'lite' (Pip Lite snapshot trick)."""
+        clean = (profile or "").strip().lower()
+        if clean not in _VALID_PIP_PROFILES:
+            return {"ok": False, "error": f"Invalid pip_profile: {profile!r}"}
+        app = self._ensure_app()
+        cfg = getattr(app, "config", None)
+        if cfg is not None:
+            cfg.pip_profile = clean
+        self._persist_pip_profile(app, clean)
+        with self._cond:
+            self._pip_profile = clean
+            self._bump_locked()
+        if clean == "lite":
+            self.stop_live_screen()
+            if hasattr(app.driver, "_live_cache"):
+                app.driver._live_cache = None
+        else:
+            self.start_live_screen()
+        return {
+            "ok": True,
+            "pip_profile": clean,
+            "live_screen_active": self._live_screen_active(),
+        }
+
+    def _sync_initial_route(self, app: Any) -> None:
+        cfg = getattr(app, "config", None)
+        pref = str(getattr(cfg, "routing_mode", "auto") or "auto").strip().lower()
+        if pref not in _VALID_ROUTING_PREFS:
+            pref = "auto"
+        pip_prof = str(getattr(cfg, "pip_profile", "live") or "live").strip().lower()
+        if pip_prof not in _VALID_PIP_PROFILES:
+            pip_prof = "live"
+        provider = str(getattr(cfg, "llm_provider", "openrouter") or "openrouter").strip().lower()
+        online = True
+        conn = getattr(app, "connectivity", None)
+        if conn is not None:
+            try:
+                online = bool(conn.is_online())
+            except Exception:
+                online = True
+        with self._cond:
+            self._routing_pref = pref
+            self._pip_profile = pip_prof
+            if pref == "offline":
+                self._route_mode = "offline"
+                self._route_note = "Offline · Local Qwen"
+            elif pref == "local":
+                self._route_mode = "local"
+                self._route_note = "Local Qwen mode"
+            elif pref == "online":
+                if online and self._agy_available(app):
+                    self._route_mode = "antigravity"
+                    self._route_note = "Online · Antigravity"
+                else:
+                    self._route_mode = "offline"
+                    self._route_note = "Offline — Online mode requires internet"
+            elif pref == "smart":
+                if online and self._agy_available(app):
+                    self._route_mode = "antigravity"
+                    self._route_note = "Smart · Qwen + Helium"
+                else:
+                    self._route_mode = "offline"
+                    self._route_note = "Smart · Offline"
+            elif provider == "antigravity" and self._agy_available(app):
+                if online:
+                    self._route_mode = "antigravity"
+                    self._route_note = ""
+                else:
+                    self._route_mode = "offline"
+                    self._route_note = "Auto · Offline (Local Qwen)"
+            else:
+                self._route_mode = "local"
+                self._route_note = ""
+
+    def _record_timing(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            self._timings.append(dict(entry))
+
+    def timings(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._timings)
+
+    def prewarm_local_qwen(self, keep_alive: str = "30m") -> None:
+        """Warm local Ollama Qwen in RAM so Offline/Local/Smart simple turns reply in ~0.4s."""
+        try:
+            if self._app is None or httpx is None:
+                return
+            cfg = getattr(self._app, "config", None)
+            base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
+            model = str(getattr(cfg, "ollama_model", "qwen2.5:1.5b") or "qwen2.5:1.5b").strip()
+            client = self._http_client()
+            if client is None:
+                return
+            client.post(
+                f"{base}/api/chat",
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                    "think": False,
+                    "keep_alive": keep_alive,
+                    "options": {"num_ctx": 1024, "num_predict": 1, "num_thread": 4, "temperature": 0.1},
+                },
+                timeout=20.0,
+            )
+        except Exception:
+            pass
+
+    def unload_local_qwen(self) -> None:
+        """Ask local Ollama to evict Qwen from RAM immediately when returning to Antigravity."""
+        try:
+            if self._app is None or httpx is None:
+                return
+            cfg = getattr(self._app, "config", None)
+            base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
+            model = str(getattr(cfg, "ollama_model", "qwen2.5:1.5b") or "qwen2.5:1.5b").strip()
+            client = self._http_client()
+            if client is None:
+                return
+            client.post(
+                f"{base}/api/chat",
+                json={"model": model, "messages": [], "keep_alive": 0},
+                timeout=3.0,
+            )
+        except Exception:
+            pass
+
+    def close_antigravity(self) -> None:
+        """Shut down the persistent official Antigravity CLI worker if wired."""
+        agy = getattr(self._app, "antigravity", None) if self._app is not None else None
+        if agy is not None and hasattr(agy, "close"):
+            try:
+                agy.close()
+            except Exception:
+                pass
+
+    def set_routing_mode(self, mode: str) -> dict[str, Any]:
+        """Switch routing preference between auto, smart, online, offline, and legacy local."""
+        pref = (mode or "").strip().lower()
+        if pref not in _VALID_ROUTING_PREFS:
+            return {"ok": False, "error": f"Invalid routing mode: {mode!r}"}
+        app = self._ensure_app()
+        cfg = getattr(app, "config", None)
+        if cfg is not None:
+            cfg.routing_mode = pref
+        self._persist_routing_pref(app, pref)
+        agy = getattr(app, "antigravity", None)
+        provider = str(getattr(cfg, "llm_provider", "openrouter") or "openrouter").strip().lower()
+        online = self._is_online(force=(pref in ("auto", "smart", "online")))
+        if pref == "auto":
+            if agy is not None and hasattr(agy, "clear_cooldown"):
+                try:
+                    agy.clear_cooldown()
+                except Exception:
+                    pass
+            if online and provider == "antigravity" and self._agy_available(app):
+                threading.Thread(target=self.unload_local_qwen, name="ollama-unload", daemon=True).start()
+                if agy is not None and hasattr(agy, "prewarm"):
+                    threading.Thread(target=agy.prewarm, name="agy-prewarm", daemon=True).start()
+                next_mode, note = "antigravity", ""
+            elif not online:
+                threading.Thread(target=self.prewarm_local_qwen, args=("10m",), name="ollama-prewarm", daemon=True).start()
+                next_mode, note = "offline", "Auto · Offline (Local Qwen)"
+            else:
+                next_mode, note = "local", "Antigravity CLI unavailable — using local Qwen" if provider == "antigravity" else ""
+        elif pref == "online":
+            if agy is not None and hasattr(agy, "clear_cooldown"):
+                try:
+                    agy.clear_cooldown()
+                except Exception:
+                    pass
+            threading.Thread(target=self.unload_local_qwen, name="ollama-unload", daemon=True).start()
+            if online and self._agy_available(app):
+                if agy is not None and hasattr(agy, "prewarm"):
+                    threading.Thread(target=agy.prewarm, name="agy-prewarm", daemon=True).start()
+                next_mode, note = "antigravity", "Online · Antigravity"
+            else:
+                next_mode, note = "offline", "Offline — Online mode requires internet"
+        elif pref == "smart":
+            if agy is not None and hasattr(agy, "clear_cooldown"):
+                try:
+                    agy.clear_cooldown()
+                except Exception:
+                    pass
+            threading.Thread(target=self.prewarm_local_qwen, args=("10m",), name="ollama-prewarm", daemon=True).start()
+            if online and self._agy_available(app):
+                if agy is not None and hasattr(agy, "prewarm"):
+                    threading.Thread(target=agy.prewarm, name="agy-prewarm", daemon=True).start()
+                next_mode, note = "antigravity", "Smart · Qwen + Helium"
+            else:
+                next_mode, note = "offline", "Smart · Offline"
+        elif pref == "local":
+            threading.Thread(target=self.prewarm_local_qwen, args=("10m",), name="ollama-prewarm", daemon=True).start()
+            next_mode, note = "local", "Local Qwen mode"
+        else:
+            threading.Thread(target=self.prewarm_local_qwen, args=("10m",), name="ollama-prewarm", daemon=True).start()
+            next_mode, note = "offline", "Offline · Local Qwen"
+        with self._cond:
+            self._routing_pref = pref
+            self._route_mode = next_mode
+            self._route_note = note
+            self._bump_locked()
+        return {
+            "ok": True,
+            "routing_pref": pref,
+            "route_mode": next_mode,
+            "route_note": note,
+            "online": online,
+            "agy_available": self._agy_available(app),
+            "model": self.model_name,
+        }
 
     def _bump_locked(self) -> None:
         self._version += 1
@@ -1005,27 +2020,46 @@ class AgentBridgeRuntime:
             return self._http
 
     def prewarm(self) -> None:
-        """Build app graph and warm local Ollama model with matching ctx/thread options."""
+        """Warm Helium (0 tokens) when online; also warm Qwen in smart/offline/local modes."""
         try:
             app = self._ensure_app()
             cfg = app.config
-            if getattr(cfg, "llm_provider", "ollama") in ("ollama", "hybrid") and httpx is not None:
-                base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
-                model = str(getattr(cfg, "ollama_model", "qwen2.5:1.5b") or "qwen2.5:1.5b").strip()
-                client = self._http_client()
-                if client is not None:
-                    client.post(
-                        f"{base}/api/chat",
-                        json={
-                            "model": model,
-                            "messages": [{"role": "user", "content": "hi"}],
-                            "stream": False,
-                            "think": False,
-                            "keep_alive": "15m",
-                            "options": {"num_ctx": 2048, "num_predict": 1, "num_thread": 4, "temperature": 0.1},
-                        },
-                        timeout=20.0,
-                    )
+            provider = str(getattr(cfg, "llm_provider", "ollama") or "ollama").strip().lower()
+            with self._lock:
+                pref = self._routing_pref
+            conn = getattr(app, "connectivity", None)
+            if conn is not None:
+                threading.Thread(
+                    target=lambda: conn.is_online(force=True),
+                    name="conn-init",
+                    daemon=True,
+                ).start()
+            online = self._is_online()
+            if provider == "antigravity" and pref == "smart" and online:
+                threading.Thread(
+                    target=self.prewarm_local_qwen,
+                    args=("10m",),
+                    name="ollama-prewarm",
+                    daemon=True,
+                ).start()
+                agy = getattr(app, "antigravity", None)
+                if agy is not None and hasattr(agy, "prewarm"):
+                    try:
+                        agy.prewarm()
+                    except Exception:
+                        pass
+                return
+            if provider == "antigravity" and pref in ("auto", "online") and online:
+                # Keep Qwen unloaded from RAM; pre-spawn `agy` until `init` at zero tokens.
+                agy = getattr(app, "antigravity", None)
+                if agy is not None and hasattr(agy, "prewarm"):
+                    try:
+                        agy.prewarm()
+                    except Exception:
+                        pass
+                return
+            if (provider in ("ollama", "hybrid") or pref in ("local", "offline") or not online) and httpx is not None:
+                self.prewarm_local_qwen(keep_alive="10m")
         except Exception:
             pass
 
@@ -1039,6 +2073,13 @@ class AgentBridgeRuntime:
             "confirm": dict(self._confirm) if self._confirm is not None else None,
             "done": self._done,
             "error": self._error,
+            "route_mode": self._route_mode,
+            "routing_pref": self._routing_pref,
+            "route_note": self._route_note,
+            "pip_profile": self._pip_profile,
+            "live_screen_active": self._live_screen_active(),
+            "online": self._is_online(),
+            "agy_available": self._agy_available(),
         }
 
     def wait_update(self, last_version: int, timeout: float = 15.0) -> tuple[int, dict[str, Any]]:
@@ -1053,16 +2094,119 @@ class AgentBridgeRuntime:
 
             app = build_app()
             app.agent._on_event = self._on_event
+            if self._live_cache is None and sys.platform == "win32":
+                self._live_cache = LiveScreenCache(shield=getattr(app, "shield", None))
+            if self._live_cache is not None and hasattr(app.driver, "_live_cache"):
+                app.driver._live_cache = self._live_cache
             self._app = app
+            self._sync_initial_route(app)
         return self._app
+
+    def start_live_screen(self) -> None:
+        """Start the event-driven LiveScreenCache background observer on Windows (Pip 'live' profile only)."""
+        if sys.platform != "win32":
+            return
+        app = self._ensure_app()
+        with self._lock:
+            prof = self._pip_profile
+        if prof == "lite":
+            if hasattr(app.driver, "_live_cache"):
+                app.driver._live_cache = None
+            return
+        cfg = getattr(app, "config", None)
+        if self._live_cache is None:
+            self._live_cache = LiveScreenCache(
+                shield=getattr(app, "shield", None),
+                capture_frames=True,
+                frame_max_width=int(getattr(cfg, "vision_max_width", 1024)),
+                frame_jpeg_quality=int(getattr(cfg, "vision_jpeg_quality", 60)),
+            )
+        if hasattr(app.driver, "_live_cache"):
+            app.driver._live_cache = self._live_cache
+        self._live_cache.start()
+
+    def trigger_live_screen(self) -> None:
+        with self._lock:
+            if self._pip_profile == "lite":
+                return
+        if self._live_cache is not None:
+            self._live_cache.trigger_refresh()
+
+    def stop_live_screen(self) -> None:
+        if self._live_cache is not None:
+            self._live_cache.stop()
+
+    def _get_skill_memory(self) -> SkillMemory | None:
+        if self._skill_memory is not None:
+            return self._skill_memory
+        if self._app is not None and hasattr(self._app, "state_dir"):
+            self._skill_memory = SkillMemory(
+                self._app.state_dir / "learned_skills.json",
+                shield=getattr(self._app, "shield", None),
+            )
+            return self._skill_memory
+        return None
+
+    def memory_stats(self) -> dict[str, Any]:
+        mem = self._get_skill_memory()
+        if mem is not None:
+            return mem.stats()
+        return {"count": 0, "bytes": 0, "max_bytes": 131072}
+
+    @property
+    def route_info(self) -> dict[str, Any]:
+        online = self._is_online()
+        should_unload = False
+        with self._cond:
+            if self._routing_pref == "auto":
+                provider = str(getattr(getattr(self._app, "config", None), "llm_provider", "") or "").strip().lower()
+                if not online and self._route_mode == "antigravity":
+                    self._route_mode = "offline"
+                    self._route_note = "Auto · Offline (Local Qwen)"
+                    self._bump_locked()
+                elif (
+                    online
+                    and provider == "antigravity"
+                    and self._agy_available()
+                    and self._route_mode == "offline"
+                    and self._route_note.startswith("Auto · Offline")
+                ):
+                    self._route_mode = "antigravity"
+                    self._route_note = ""
+                    self._bump_locked()
+                    should_unload = True
+            info = {
+                "route_mode": self._route_mode,
+                "routing_pref": self._routing_pref,
+                "route_note": self._route_note,
+                "pip_profile": self._pip_profile,
+                "live_screen_active": self._live_screen_active(),
+                "online": online,
+                "agy_available": self._agy_available(),
+            }
+        if should_unload:
+            threading.Thread(target=self.unload_local_qwen, name="ollama-unload", daemon=True).start()
+        return info
 
     @property
     def model_name(self) -> str:
         try:
             app = self._ensure_app()
             cfg = app.config
-            if getattr(cfg, "llm_provider", "openrouter") in ("ollama", "hybrid"):
-                return str(getattr(cfg, "ollama_model", "gemma4:e2b"))
+            provider = str(getattr(cfg, "llm_provider", "openrouter") or "openrouter").strip().lower()
+            ollama_model = str(getattr(cfg, "ollama_model", "gemma4:e2b"))
+            if provider == "antigravity":
+                with self._lock:
+                    pref = self._routing_pref
+                    rmode = self._route_mode
+                if pref in ("local", "offline") or rmode in ("local", "offline"):
+                    return ollama_model
+                agy = getattr(app, "antigravity", None)
+                if agy is not None and self._agy_available(app):
+                    return f"antigravity/{getattr(agy, 'model', getattr(cfg, 'antigravity_model', 'gemini-helium-low'))}"
+                return ollama_model
+            if provider in ("ollama", "hybrid"):
+                return ollama_model
             return "openrouter:free"
         except Exception:
             return "gemma4:e2b"
@@ -1085,8 +2229,29 @@ class AgentBridgeRuntime:
             "wait": "Waiting",
         }
         etype = evt.get("type")
+        if etype == "timing":
+            self._record_timing(
+                {
+                    "kind": "agent_turn",
+                    "model": str(evt.get("model") or ""),
+                    "call": evt.get("call"),
+                    "capture_ms": evt.get("capture_ms"),
+                    "model_ms": evt.get("model_ms"),
+                    "execute_ms": evt.get("execute_ms"),
+                    "actions": evt.get("actions"),
+                }
+            )
+            return
         with self._cond:
             changed = False
+            if etype in ("step", "done") and self._app is not None:
+                cfg_obj = getattr(self._app, "config", None)
+                if str(getattr(cfg_obj, "llm_provider", "") or "").strip().lower() == "antigravity":
+                    rtr = getattr(self._app, "router", None)
+                    rm = getattr(rtr, "last_route_mode", None)
+                    if isinstance(rm, str) and rm:
+                        self._route_mode = rm
+                        self._route_note = str(getattr(rtr, "last_route_reason", "") or "")
             if etype == "state":
                 self._state = str(evt.get("state") or "idle")
                 changed = True
@@ -1137,14 +2302,59 @@ class AgentBridgeRuntime:
                 self._state = "blocked"
                 changed = True
             elif etype == "error":
-                self._error = str(evt.get("message") or "Something went wrong.")
+                msg = str(evt.get("message") or "Something went wrong.")
+                msg_low = msg.lower()
+                if (
+                    self._app is not None
+                    and httpx is not None
+                    and self._active_goal
+                    and self._learned_run_id != self._run_id
+                    and any(k in msg_low for k in ("max calls", "could not find", "unknown target"))
+                ):
+                    self._learned_run_id = self._run_id
+                    rid = self._run_id
+                    goal_copy = self._active_goal
+                    self._state = "thinking"
+                    self._steps.append("Searching the web to learn how…")
+                    self._steps = self._steps[-12:]
+                    self._bump_locked()
+                    threading.Thread(
+                        target=self._try_search_and_learn,
+                        args=(rid, goal_copy, msg, self._app),
+                        name="voice-sidecar-learn",
+                        daemon=True,
+                    ).start()
+                    return
+                self._error = msg
                 self._done = True
                 self._running = False
                 self._confirm = None
                 self._state = "error"
                 changed = True
             elif etype == "done":
-                self._reply = str(evt.get("message") or "Done.")
+                msg = str(evt.get("message") or "Done.")
+                if (
+                    evt.get("ask_user")
+                    and self._app is not None
+                    and httpx is not None
+                    and self._active_goal
+                    and self._learned_run_id != self._run_id
+                ):
+                    self._learned_run_id = self._run_id
+                    rid = self._run_id
+                    goal_copy = self._active_goal
+                    self._state = "thinking"
+                    self._steps.append("Searching the web to learn how…")
+                    self._steps = self._steps[-12:]
+                    self._bump_locked()
+                    threading.Thread(
+                        target=self._try_search_and_learn,
+                        args=(rid, goal_copy, msg, self._app),
+                        name="voice-sidecar-learn",
+                        daemon=True,
+                    ).start()
+                    return
+                self._reply = msg
                 self._done = True
                 self._running = False
                 self._confirm = None
@@ -1152,6 +2362,12 @@ class AgentBridgeRuntime:
                 changed = True
             if changed:
                 self._bump_locked()
+        if etype in ("confirm", "elevated") and self._on_confirm_hook is not None:
+            threading.Thread(
+                target=self._on_confirm_hook,
+                name="voice-confirm-resume",
+                daemon=True,
+            ).start()
         if etype in ("done", "error", "blocked") and self._app is not None:
             overlay = getattr(self._app, "overlay", None)
             if overlay is not None and hasattr(overlay, "fade_out"):
@@ -1160,20 +2376,231 @@ class AgentBridgeRuntime:
                 except Exception:
                     pass
 
+    def prefetch_voice_goal(self, goal: str) -> None:
+        """Start executing a transcribed voice goal immediately before UI poll catches up."""
+        clean = _normalize_transcript((goal or "").strip())
+        if not clean:
+            return
+        res = self.run(clean)
+        if res.get("ok"):
+            with self._cond:
+                self._prefetched_goal = clean
+                self._prefetched_rid = int(res.get("run_id") or 0)
+                self._prefetched_reply = res.get("instant_reply")
+                self._prefetched_at = time.monotonic()
+
+    def has_pending_confirm(self) -> bool:
+        with self._lock:
+            return self._confirm is not None
+
+    def handle_voice_confirm(self, text: str) -> str | None:
+        """Approve/decline an active confirmation prompt via speech; returns allowed/declined/unclear/None."""
+        if not self.has_pending_confirm():
+            return None
+        decision = parse_voice_confirm_decision(text)
+        if decision is True:
+            self.confirm(True)
+            with self._cond:
+                self._steps.append("Allowed by voice.")
+                self._steps = self._steps[-12:]
+                self._bump_locked()
+            return "allowed"
+        if decision is False:
+            self.confirm(False)
+            with self._cond:
+                self._reply = "Declined by voice — I won't do that."
+                self._done = True
+                self._running = False
+                self._state = "idle"
+                self._bump_locked()
+            return "declined"
+        return "unclear"
+
     def run(self, goal: str) -> dict[str, Any]:
         clean = _normalize_transcript((goal or "").strip())
         if not clean:
             return {"ok": False, "error": "Goal cannot be empty."}
+        if self.has_pending_confirm():
+            v_res = self.handle_voice_confirm(clean)
+            if v_res in ("allowed", "declined"):
+                msg = "Allowed." if v_res == "allowed" else "Declined — I won't do that."
+                with self._cond:
+                    rid = self._run_id
+                return {"ok": True, "run_id": rid, "instant_reply": msg}
+        with self._cond:
+            if (
+                self._prefetched_goal
+                and self._prefetched_goal == clean
+                and (time.monotonic() - self._prefetched_at) <= 3.0
+                and self._prefetched_rid == self._run_id
+            ):
+                rid = self._prefetched_rid
+                rep = self._prefetched_reply
+                self._prefetched_goal = ""
+                return {"ok": True, "run_id": rid, "instant_reply": rep}
+        if _REPEAT_CMD_RE.match(_strip_conversational_filler(clean)):
+            with self._cond:
+                prev = self._last_goal
+            if not prev:
+                msg = "Nothing to repeat yet — tell me what you'd like me to do."
+                with self._cond:
+                    self._run_id += 1
+                    rid = self._run_id
+                    self._active_goal = ""
+                    self._running = False
+                    self._state = "done"
+                    self._steps = [msg]
+                    self._reply = msg
+                    self._confirm = None
+                    self._done = True
+                    self._error = ""
+                    self._bump_locked()
+                return {"ok": True, "run_id": rid, "instant_reply": msg}
+            clean = prev
+        else:
+            with self._cond:
+                self._last_goal = clean
+        stripped = _strip_conversational_filler(clean)
+        if _SET_PIP_LITE_RE.match(stripped):
+            res_prof = self.set_pip_profile("lite")
+            msg = "Switched to Pip Lite — snapshot-on-demand mode with zero background screen scanning."
+            with self._cond:
+                self._run_id += 1
+                rid = self._run_id
+                self._active_goal = ""
+                self._running = False
+                self._state = "done"
+                self._steps = [msg]
+                self._reply = msg
+                self._confirm = None
+                self._done = True
+                self._error = ""
+                self._bump_locked()
+            return {
+                "ok": True,
+                "run_id": rid,
+                "instant_reply": msg,
+                "pip_profile": res_prof.get("pip_profile", "lite"),
+                "live_screen_active": res_prof.get("live_screen_active", False),
+            }
+        if _SET_PIP_LIVE_RE.match(stripped):
+            res_prof = self.set_pip_profile("live")
+            msg = "Switched to Pip (Live Screen) — real-time event-driven screen tracking active."
+            with self._cond:
+                self._run_id += 1
+                rid = self._run_id
+                self._active_goal = ""
+                self._running = False
+                self._state = "done"
+                self._steps = [msg]
+                self._reply = msg
+                self._confirm = None
+                self._done = True
+                self._error = ""
+                self._bump_locked()
+            return {
+                "ok": True,
+                "run_id": rid,
+                "instant_reply": msg,
+                "pip_profile": res_prof.get("pip_profile", "live"),
+                "live_screen_active": res_prof.get("live_screen_active", False),
+            }
+
+        mode_switch: tuple[str, str] | None = None
+        if _SET_SMART_RE.match(stripped):
+            mode_switch = ("smart", "Switched to Smart mode — local Qwen for quick tasks, Antigravity Helium for complex or visual ones.")
+        elif _SET_OFFLINE_RE.match(stripped):
+            mode_switch = ("offline", "Switched to Offline mode — using local Qwen only, zero network.")
+        elif _SET_LOCAL_RE.match(stripped):
+            mode_switch = ("local", "Switched to local Qwen mode.")
+        elif _SET_ONLINE_ONLY_RE.match(stripped):
+            mode_switch = ("online", "Switched to Online mode — using Antigravity Helium only.")
+        elif _SET_AGY_RE.match(stripped):
+            mode_switch = ("auto", "Switched to Auto mode — Antigravity when online, local Qwen when offline.")
+        if mode_switch is not None:
+            target_pref, msg = mode_switch
+            res_mode = self.set_routing_mode(target_pref)
+            if target_pref == "auto" and res_mode.get("route_mode") == "offline":
+                msg = "Switched to Auto mode — currently offline, using local Qwen."
+            elif target_pref == "auto" and res_mode.get("route_mode") != "antigravity":
+                msg = "Switched to Auto mode — Antigravity CLI unavailable, using local Qwen."
+            elif target_pref == "online" and res_mode.get("route_mode") != "antigravity":
+                msg = "Switched to Online mode — you appear offline right now."
+            elif target_pref == "smart" and res_mode.get("route_mode") == "offline":
+                msg = "Switched to Smart mode — offline right now, using local Qwen."
+            with self._cond:
+                self._run_id += 1
+                rid = self._run_id
+                self._active_goal = ""
+                self._running = False
+                self._state = "done"
+                self._steps = [msg]
+                self._reply = msg
+                self._confirm = None
+                self._done = True
+                self._error = ""
+                self._bump_locked()
+            return {
+                "ok": True,
+                "run_id": rid,
+                "instant_reply": msg,
+                "route_mode": res_mode.get("route_mode", target_pref),
+                "routing_pref": target_pref,
+                "online": res_mode.get("online", True),
+            }
+
+        if _MODEL_STATUS_RE.match(stripped):
+            info = self.route_info
+            pref_now = str(info.get("routing_pref") or "auto")
+            rm_now = str(info.get("route_mode") or "")
+            if pref_now == "smart":
+                mode_label = "Smart (Qwen + Helium)" if rm_now != "offline" else "Smart (Offline · Qwen)"
+            elif pref_now == "online":
+                mode_label = "Online (Antigravity)" if rm_now != "offline" else "Online (Offline)"
+            else:
+                mode_label = {
+                    "antigravity": "Auto (Antigravity)",
+                    "local": "Local Qwen",
+                    "offline": "Offline",
+                    "direct": "Direct",
+                }.get(rm_now, pref_now)
+            msg = f"I'm currently in {mode_label} mode using {self.model_name}."
+            with self._cond:
+                self._run_id += 1
+                rid = self._run_id
+                self._active_goal = ""
+                self._running = False
+                self._state = "done"
+                self._steps = [msg]
+                self._reply = msg
+                self._confirm = None
+                self._done = True
+                self._error = ""
+                self._route_mode = "direct"
+                self._route_note = ""
+                self._bump_locked()
+            return {"ok": True, "run_id": rid, "instant_reply": msg, "route_mode": "direct"}
+
         app = self._ensure_app()
+        t_direct0 = time.perf_counter()
         # Instant safe fast-path for unambiguous app/site/search/scroll/unmute/click commands.
         try:
             instant = try_instant_action(clean, app.driver, shield=getattr(app, "shield", None))
         except Exception as exc:
             instant = f"Couldn't launch that: {exc}"
         if instant is not None:
+            self._record_timing(
+                {
+                    "kind": "direct",
+                    "route_mode": "direct",
+                    "goal": clean[:60],
+                    "total_ms": round((time.perf_counter() - t_direct0) * 1000.0, 2),
+                }
+            )
             with self._cond:
                 self._run_id += 1
                 rid = self._run_id
+                self._active_goal = ""
                 self._running = False
                 self._state = "done"
                 self._steps = [instant]
@@ -1181,12 +2608,79 @@ class AgentBridgeRuntime:
                 self._confirm = None
                 self._done = True
                 self._error = ""
+                self._route_mode = "direct"
+                self._route_note = ""
                 self._bump_locked()
-            return {"ok": True, "run_id": rid, "instant_reply": instant}
+            return {"ok": True, "run_id": rid, "instant_reply": instant, "route_mode": "direct"}
 
-        if not _is_desktop_goal(clean) and httpx is not None:
+        mem = self._get_skill_memory()
+        if mem is not None:
+            mem_reply: str | None = None
+            if _MEMORY_STATUS_RE.match(stripped):
+                st_m = mem.stats()
+                kb = st_m["bytes"] / 1024.0
+                cap_kb = int(st_m["max_bytes"] // 1024)
+                mem_reply = f"I remember {st_m['count']} learned skills ({kb:.1f} KB of {cap_kb} KB max on D:)."
+            elif _CLEAR_MEMORY_RE.match(stripped):
+                n = mem.clear()
+                mem_reply = f"Cleared {n} learned skills from memory."
+            else:
+                m_forget = _FORGET_MEMORY_RE.match(stripped)
+                if m_forget:
+                    target = _strip_conversational_filler(m_forget.group(1))
+                    if target and mem.forget(target):
+                        mem_reply = f"Forgot “{target}” from permanent memory."
+                    elif target:
+                        mem_reply = f"I didn't have “{target}” saved in memory."
+            if mem_reply is not None:
+                with self._cond:
+                    self._run_id += 1
+                    rid = self._run_id
+                    self._active_goal = ""
+                    self._running = False
+                    self._state = "done"
+                    self._steps = [mem_reply]
+                    self._reply = mem_reply
+                    self._confirm = None
+                    self._done = True
+                    self._error = ""
+                    self._route_mode = "direct"
+                    self._route_note = ""
+                    self._bump_locked()
+                return {"ok": True, "run_id": rid, "instant_reply": mem_reply, "route_mode": "direct"}
+
+        remembered_hint = ""
+        if _is_desktop_goal(clean) and mem is not None:
+            skill = mem.lookup(clean, kind="action")
+            if skill is not None:
+                if skill.safe_uri and _SAFE_LEARN_URI_RE.match(skill.safe_uri):
+                    try:
+                        _open_uri_safe(skill.safe_uri, app.driver)
+                        note = skill.answer or f"opened {skill.safe_uri}"
+                        reply_mem = f"Done — {note} (remembered)."
+                        with self._cond:
+                            self._run_id += 1
+                            rid = self._run_id
+                            self._active_goal = ""
+                            self._running = False
+                            self._state = "done"
+                            self._steps = [reply_mem]
+                            self._reply = reply_mem
+                            self._confirm = None
+                            self._done = True
+                            self._error = ""
+                            self._route_mode = "direct"
+                            self._route_note = ""
+                            self._bump_locked()
+                        return {"ok": True, "run_id": rid, "instant_reply": reply_mem, "route_mode": "direct"}
+                    except Exception:
+                        pass
+                elif skill.hint and len(_split_multi_steps(clean)) < 2:
+                    remembered_hint = skill.hint
+
+        if not _is_desktop_goal(clean):
             provider = str(getattr(app.config, "llm_provider", "ollama") or "ollama").strip().lower()
-            if provider in ("ollama", "hybrid"):
+            if (provider == "antigravity") or (provider in ("ollama", "hybrid") and httpx is not None):
                 self._chat_cancel.set()
                 cancel = threading.Event()
                 self._chat_cancel = cancel
@@ -1209,47 +2703,634 @@ class AgentBridgeRuntime:
                 ).start()
                 return {"ok": True, "run_id": rid, "instant_reply": None}
 
+        steps = _split_multi_steps(clean) if _is_desktop_goal(clean) else []
+        if len(steps) >= 2:
+            self._queue_cancel.set()
+            cancel = threading.Event()
+            self._queue_cancel = cancel
+            with self._cond:
+                self._run_id += 1
+                rid = self._run_id
+                self._active_goal = ""
+                self._running = True
+                self._state = "thinking"
+                self._steps = []
+                self._reply = ""
+                self._confirm = None
+                self._done = False
+                self._error = ""
+                self._bump_locked()
+            threading.Thread(
+                target=self._run_step_queue,
+                args=(rid, steps, cancel, app),
+                name="voice-sidecar-queue",
+                daemon=True,
+            ).start()
+            return {"ok": True, "run_id": rid, "instant_reply": None}
+
         with self._cond:
             self._run_id += 1
             rid = self._run_id
+            self._active_goal = clean
             self._running = True
             self._state = "thinking"
-            self._steps = []
+            self._steps = [f"Using remembered tip: {remembered_hint[:80]}"] if remembered_hint else []
             self._reply = ""
             self._confirm = None
             self._done = False
             self._error = ""
             self._bump_locked()
 
-        app.agent.run_goal(clean)
+        goal_to_run = f"{clean} (Hint: {remembered_hint})" if remembered_hint else clean
+        _speculative_focus(clean, app.driver, shield=getattr(app, "shield", None))
+        app.agent.run_goal(goal_to_run)
         return {"ok": True, "run_id": rid, "instant_reply": None}
+
+    def _try_search_and_learn(self, rid: int, goal: str, fail_reason: str, app: Any) -> None:
+        with self._lock:
+            is_offline = self._routing_pref == "offline"
+        if is_offline:
+            with self._cond:
+                if self._run_id == rid:
+                    self._running = False
+                    self._done = True
+                    self._state = "done"
+                    self._route_mode = "offline"
+                    self._route_note = "Offline mode"
+                    self._reply = f"I got stuck ({fail_reason}) and I'm in offline mode — switch to Auto to search the web."
+                    self._bump_locked()
+            return
+        shield = getattr(app, "shield", None)
+        snippets = search_web_snippets(f"{goal} windows 11", max_results=3, shield=shield)
+        if not snippets:
+            with self._cond:
+                if self._run_id == rid:
+                    self._running = False
+                    self._done = True
+                    self._state = "done"
+                    self._reply = (
+                        f"I got stuck ({fail_reason}) and couldn't reach free web search right now — "
+                        "want me to open a Google search in Edge?"
+                    )
+                    self._bump_locked()
+            return
+
+        formatted = format_snippets_for_prompt(snippets)
+        sources = ", ".join(dict.fromkeys(s.get("source") or "Web" for s in snippets))
+        cfg = app.config
+        base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
+        model = str(getattr(cfg, "ollama_model", "qwen2.5:1.5b") or "qwen2.5:1.5b").strip()
+        learned: dict[str, Any] = {}
+        client = self._http_client()
+        if client is not None:
+            try:
+                resp = client.post(
+                    f"{base}/api/chat",
+                    json={
+                        "model": model,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You extract a safe Windows action from web snippets. "
+                                    "Output JSON with safe_uri (only ms-settings:... or empty string), "
+                                    "hint (short UI step to try, or empty), and answer (concise factual steps from snippets only)."
+                                ),
+                            },
+                            {
+                                "role": "user",
+                                "content": f"Goal: {goal}\nSnippets:\n{formatted}",
+                            },
+                        ],
+                        "format": _LEARN_JSON_SCHEMA,
+                        "stream": False,
+                        "think": False,
+                        "keep_alive": "15m",
+                        "options": {"num_ctx": 2048, "num_predict": 160, "num_thread": 4, "temperature": 0.1},
+                    },
+                    timeout=12.0,
+                )
+                if resp.status_code == 200:
+                    raw_c = ((resp.json().get("message") or {}).get("content")) or ""
+                    parsed = json.loads(raw_c)
+                    if isinstance(parsed, dict):
+                        learned = parsed
+            except Exception:
+                learned = {}
+
+        safe_uri = str(learned.get("safe_uri") or "").strip()
+        hint = str(learned.get("hint") or "").strip()
+        answer = str(learned.get("answer") or "").strip()
+        mem = self._get_skill_memory()
+        if safe_uri and _SAFE_LEARN_URI_RE.match(safe_uri):
+            try:
+                _open_uri_safe(safe_uri, app.driver)
+                note = answer or f"Opened {safe_uri} based on {sources}."
+                if mem is not None:
+                    mem.save(goal=goal, safe_uri=safe_uri, hint=hint, answer=note, source=sources, kind="action")
+                with self._cond:
+                    if self._run_id == rid:
+                        self._running = False
+                        self._done = True
+                        self._state = "done"
+                        tag = "learned & saved" if mem is not None else sources
+                        self._reply = f"{note} ({tag})"
+                        self._bump_locked()
+                return
+            except Exception:
+                pass
+        if hint and hasattr(app.agent, "run_goal_sync"):
+            with self._cond:
+                if self._run_id == rid:
+                    self._steps.append(f"Retrying with tip: {hint[:80]}")
+                    self._steps = self._steps[-12:]
+                    self._bump_locked()
+            orig_cb = getattr(app.agent, "_on_event", None)
+            retry_ok = False
+
+            def _track_retry(evt: dict[str, Any]) -> None:
+                nonlocal retry_ok
+                etype = evt.get("type")
+                if etype == "done" and not evt.get("aborted") and not evt.get("ask_user"):
+                    retry_ok = True
+                if orig_cb is not None:
+                    orig_cb(evt)
+                else:
+                    self._on_event(evt)
+
+            app.agent._on_event = _track_retry
+            try:
+                app.agent.run_goal_sync(f"{goal} (Hint: {hint})")
+                if retry_ok and mem is not None:
+                    mem.save(goal=goal, hint=hint, answer=answer, source=sources, kind="action")
+                return
+            except Exception:
+                pass
+            finally:
+                app.agent._on_event = orig_cb
+        if answer and mem is not None and not _LIVE_VOLATILE_RE.search(goal):
+            mem.save(goal=goal, answer=answer, source=sources, kind="fact")
+        with self._cond:
+            if self._run_id == rid:
+                self._running = False
+                self._done = True
+                self._state = "done"
+                if answer:
+                    self._reply = f"{answer} ({sources})"
+                else:
+                    self._reply = f"From {sources}: {snippets[0].get('snippet', '')}"
+                self._bump_locked()
+
+    def _run_step_queue(self, rid: int, steps: list[str], cancel: threading.Event, app: Any) -> None:
+        done_summaries: list[str] = []
+        prev_opened = False
+        pre_open_hwnd = 0
+        shield = getattr(app, "shield", None)
+        orig_on_event = getattr(app.agent, "_on_event", None)
+
+        try:
+            for idx, step in enumerate(steps):
+                if cancel.is_set():
+                    with self._cond:
+                        if self._run_id == rid:
+                            self._running = False
+                            self._done = True
+                            self._state = "idle"
+                            self._reply = "Stopped."
+                            self._bump_locked()
+                    return
+                if prev_opened:
+                    waited = 0.0
+                    while waited < 0.45:
+                        if cancel.is_set():
+                            return
+                        try:
+                            if pre_open_hwnd and app.driver.active_window_info().hwnd != pre_open_hwnd:
+                                break
+                        except Exception:
+                            pass
+                        time.sleep(0.04)
+                        waited += 0.04
+                with self._cond:
+                    if self._run_id != rid:
+                        return
+                    self._state = "acting"
+                    self._steps.append(f"Step {idx + 1}/{len(steps)}: {step}")
+                    self._steps = self._steps[-12:]
+                    self._bump_locked()
+
+                try:
+                    pre_open_hwnd = int(app.driver.active_window_info().hwnd or 0)
+                except Exception:
+                    pre_open_hwnd = 0
+
+                try:
+                    instant = try_instant_action(step, app.driver, shield=shield)
+                except Exception as exc:
+                    with self._cond:
+                        if self._run_id == rid:
+                            self._running = False
+                            self._done = True
+                            self._state = "error"
+                            self._error = f"Step {idx + 1} failed: {exc}"
+                            self._bump_locked()
+                    return
+
+                if instant is not None:
+                    short = re.sub(r"^Done\s*—\s*", "", instant)
+                    short = re.sub(r"\s*What would you like me to do next\?$", "", short).strip().rstrip(".")
+                    done_summaries.append(short)
+                    prev_opened = bool(_OPEN_RE.match(_strip_conversational_filler(step)))
+                    continue
+
+                # Delegate complex step to AgentController with 1 automatic retry on transient miss.
+                step_outcome: dict[str, Any] = {"ok": False, "msg": "", "blocked": False}
+
+                def _run_one(goal_text: str, *, emit_errors: bool) -> None:
+                    def _step_event(evt: dict[str, Any]) -> None:
+                        etype = evt.get("type")
+                        if etype == "done":
+                            step_outcome["ok"] = not bool(evt.get("aborted"))
+                            step_outcome["msg"] = str(evt.get("message") or step)
+                        elif etype in ("blocked", "budget"):
+                            step_outcome["ok"] = False
+                            step_outcome["blocked"] = True
+                            step_outcome["msg"] = str(evt.get("message") or evt.get("reason") or "Step stopped.")
+                            self._on_event(evt)
+                        elif etype == "error":
+                            step_outcome["ok"] = False
+                            step_outcome["msg"] = str(evt.get("message") or "Step stopped.")
+                            if emit_errors:
+                                self._on_event(evt)
+                        elif etype in ("confirm", "elevated", "state", "step"):
+                            self._on_event(evt)
+
+                    app.agent._on_event = _step_event
+                    try:
+                        app.agent.run_goal_sync(goal_text)
+                    finally:
+                        app.agent._on_event = orig_on_event
+
+                _run_one(step, emit_errors=False)
+                if not step_outcome["ok"] and not step_outcome["blocked"] and not cancel.is_set():
+                    if self._live_cache is not None:
+                        self._live_cache.invalidate()
+                    with self._cond:
+                        if self._run_id == rid:
+                            self._steps.append(f"Retrying step {idx + 1}/{len(steps)}: {step}")
+                            self._steps = self._steps[-12:]
+                            self._bump_locked()
+                    time.sleep(0.15)
+                    step_outcome["ok"] = False
+                    step_outcome["msg"] = ""
+                    _run_one(
+                        f"{step} (Hint: previous attempt did not complete — verify and finish it.)",
+                        emit_errors=True,
+                    )
+
+                if not step_outcome["ok"] or cancel.is_set():
+                    with self._cond:
+                        if self._run_id == rid and not self._done:
+                            self._running = False
+                            self._done = True
+                            self._state = "idle" if cancel.is_set() else "error"
+                            if cancel.is_set():
+                                self._reply = "Stopped."
+                            else:
+                                self._error = step_outcome["msg"] or f"Stopped at step {idx + 1}: {step}"
+                            self._bump_locked()
+                    return
+
+                done_summaries.append(step_outcome["msg"].rstrip(".") or step)
+                prev_opened = bool(_OPEN_RE.match(_strip_conversational_filler(step)))
+
+            with self._cond:
+                if self._run_id == rid:
+                    self._running = False
+                    self._done = True
+                    self._state = "done"
+                    self._reply = "Done — " + "; ".join(done_summaries) + "."
+                    self._bump_locked()
+        except Exception as exc:
+            with self._cond:
+                if self._run_id == rid and not cancel.is_set():
+                    self._running = False
+                    self._done = True
+                    self._state = "error"
+                    self._error = str(exc)
+                    self._bump_locked()
 
     def _run_fast_chat(self, rid: int, text: str, cancel: threading.Event, cfg: Any) -> None:
         base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
         model = str(getattr(cfg, "ollama_model", "qwen2.5:1.5b") or "qwen2.5:1.5b").strip()
+        provider = str(getattr(cfg, "llm_provider", "ollama") or "ollama").strip().lower()
+        with self._lock:
+            pref = self._routing_pref
+        shield = getattr(self._app, "shield", None) if self._app is not None else None
+
+        web_context = ""
+        sources = ""
+        is_volatile = bool(_LIVE_VOLATILE_RE.search(text))
+        is_screen_q = bool(_SCREEN_VISION_Q_RE.search(text))
+        net_online = self._is_online() if pref in ("auto", "smart", "online") else False
+
+        if pref == "online" and not net_online:
+            with self._cond:
+                if self._run_id == rid:
+                    self._running = False
+                    self._done = True
+                    self._state = "error"
+                    self._route_mode = "offline"
+                    self._route_note = "Offline — Online mode requires internet"
+                    self._error = "You appear offline — Online mode requires internet. Switch to Auto, Smart, or Offline for local Qwen."
+                    self._bump_locked()
+            return
+
+        mem = self._get_skill_memory()
+        needs_web = bool(
+            pref != "offline"
+            and net_online
+            and not is_screen_q
+            and _NEEDS_WEB_SEARCH_RE.search(text)
+            and not _IDENTITY_Q_RE.match(text.strip())
+        )
+        if needs_web:
+            if not is_volatile and mem is not None:
+                cached = mem.lookup(text, kind="fact")
+                if cached is not None and cached.answer:
+                    with self._cond:
+                        if self._run_id == rid:
+                            self._running = False
+                            self._done = True
+                            self._state = "done"
+                            self._route_mode = "direct"
+                            self._route_note = ""
+                            src_note = f"remembered — {cached.source}" if cached.source else "remembered"
+                            self._reply = f"{cached.answer} ({src_note})"
+                            self._bump_locked()
+                    return
+            with self._cond:
+                if self._run_id == rid:
+                    self._steps = ["Searching the web…"]
+                    self._bump_locked()
+            snippets = search_web_snippets(text, max_results=4, shield=shield)
+            if cancel.is_set():
+                return
+            if not snippets:
+                with self._cond:
+                    if self._run_id == rid:
+                        self._running = False
+                        self._done = True
+                        self._state = "done"
+                        if _LIVE_VOLATILE_RE.search(text):
+                            self._reply = (
+                                "I couldn't verify live results via free search right now — "
+                                "want me to open Google Search in Edge?"
+                            )
+                        else:
+                            self._reply = (
+                                "I couldn't find verified info online right now — "
+                                "want me to open a Google search in Edge?"
+                            )
+                        self._bump_locked()
+                return
+            web_context = format_snippets_for_prompt(snippets)
+            sources = ", ".join(dict.fromkeys(s.get("source") or "Web" for s in snippets))
+
+        user_content = text
+        if web_context:
+            user_content = f"Question: {text}\n\n[Web results]\n{web_context}"
+
+        fallback_mode: str | None = None
+        fallback_note = ""
+        smart_use_helium = pref == "smart" and (is_screen_q or is_complex_prompt(text))
+        try_agy = provider == "antigravity" and (
+            pref == "online"
+            or (pref == "auto" and net_online)
+            or (pref == "smart" and smart_use_helium and net_online)
+        )
+        if try_agy:
+            agy = getattr(self._app, "antigravity", None) if self._app is not None else None
+            if agy is not None and self._agy_available(self._app):
+                agy_model = str(getattr(agy, "model", getattr(cfg, "antigravity_model", "gemini-helium-low")))
+                agy_sys = (
+                    f"You are Pip, a concise, warm Windows desktop assistant running on {agy_model} via "
+                    "the official Antigravity CLI (with local Qwen fallback on this PC). "
+                    "Do NOT call any tools, shell commands, or file operations. Reply briefly in plain text."
+                )
+                if web_context:
+                    agy_sys += " Answer ONLY using the provided [Web results] snippets. Mention the source briefly."
+                start_note = (
+                    "Online · Antigravity" if pref == "online"
+                    else ("Smart · Antigravity" if pref == "smart" else "")
+                )
+                with self._cond:
+                    if self._run_id == rid:
+                        self._route_mode = "antigravity"
+                        self._route_note = start_note
+                        self._bump_locked()
+
+                def _on_agy_token(tok: str) -> None:
+                    if cancel.is_set() or not tok:
+                        return
+                    with self._cond:
+                        if self._run_id != rid:
+                            return
+                        self._reply += tok
+                        self._bump_locked()
+
+                try:
+                    screen_handled = False
+                    if is_screen_q and hasattr(agy, "answer_with_image"):
+                        driver = getattr(self._app, "driver", None) if self._app is not None else None
+                        if driver is not None and hasattr(driver, "observe"):
+                            obs = driver.observe(
+                                include_screenshot=True,
+                                max_nodes=int(getattr(cfg, "uia_max_nodes", 16)),
+                                max_width=int(getattr(cfg, "vision_max_width", 1024)),
+                                jpeg_quality=int(getattr(cfg, "vision_jpeg_quality", 65)),
+                            )
+                            if shield is not None and shield.is_window_blocked(obs.window) is not None:
+                                if hasattr(agy, "clear_vision_image"):
+                                    agy.clear_vision_image()
+                                with self._cond:
+                                    if self._run_id == rid:
+                                        self._running = False
+                                        self._done = True
+                                        self._state = "blocked"
+                                        self._reply = "That window is protected by PrivacyShield, so I won't capture it."
+                                        self._bump_locked()
+                                return
+                            if getattr(obs, "image_jpeg", None):
+                                full_reply = agy.answer_with_image(
+                                    f"Active window: {obs.window.title} ({obs.window.process_name}).\nQuestion: {text}",
+                                    obs.image_jpeg,
+                                    on_token=_on_agy_token,
+                                )
+                                screen_handled = True
+                    if not screen_handled:
+                        sturns = getattr(agy, "session_turns", 0)
+                        if isinstance(sturns, int) and sturns > 0 and not web_context:
+                            agy_prompt = f"Reply briefly in plain text without tools:\n{user_content}"
+                        else:
+                            agy_prompt = f"{agy_sys}\n\n{user_content}"
+                        t_agy0 = time.perf_counter()
+                        full_reply = agy.send_prompt(agy_prompt, on_token=_on_agy_token)
+                        self._record_timing(
+                            {
+                                "kind": "chat",
+                                "route_mode": "antigravity",
+                                "goal": text[:60],
+                                "total_ms": round((time.perf_counter() - t_agy0) * 1000.0, 1),
+                            }
+                        )
+                    if cancel.is_set():
+                        return
+                    self._mark_online(True)
+                    with self._cond:
+                        if self._run_id == rid:
+                            raw_answer = (full_reply or self._reply).strip()
+                            self._running = False
+                            self._done = True
+                            self._state = "done"
+                            self._route_mode = "antigravity"
+                            self._route_note = start_note
+                            if not raw_answer:
+                                self._reply = "I'm here — how can I help?"
+                            elif sources and sources.split(",")[0].strip().lower() not in raw_answer.lower():
+                                self._reply = f"{raw_answer} ({sources})"
+                            else:
+                                self._reply = raw_answer
+                            self._bump_locked()
+                    if not is_volatile and sources and raw_answer and mem is not None:
+                        mem.save(goal=text, answer=raw_answer, source=sources, kind="fact")
+                    return
+                except AntigravityQuotaError:
+                    if pref == "online":
+                        with self._cond:
+                            if self._run_id == rid:
+                                self._running = False
+                                self._done = True
+                                self._state = "error"
+                                self._route_mode = "antigravity"
+                                self._route_note = "Antigravity quota reached"
+                                self._error = "Antigravity quota reached — switch to Auto, Smart, or Offline for local Qwen (paid overages stay off)."
+                                self._bump_locked()
+                        return
+                    fallback_mode, fallback_note = "local", "Quota reached — Local Qwen"
+                except AntigravityOfflineError:
+                    self._mark_online(False)
+                    if pref == "online":
+                        with self._cond:
+                            if self._run_id == rid:
+                                self._running = False
+                                self._done = True
+                                self._state = "error"
+                                self._route_mode = "offline"
+                                self._route_note = "Offline"
+                                self._error = "Antigravity unreachable (offline) — switch to Auto or Offline for local Qwen."
+                                self._bump_locked()
+                        return
+                    fallback_mode, fallback_note = "offline", "Offline — Local Qwen"
+                except AntigravityError as exc:
+                    if pref == "online":
+                        with self._cond:
+                            if self._run_id == rid:
+                                self._running = False
+                                self._done = True
+                                self._state = "error"
+                                self._route_mode = "antigravity"
+                                self._route_note = "Antigravity error"
+                                self._error = f"Antigravity error: {exc}"
+                                self._bump_locked()
+                        return
+                    fallback_mode, fallback_note = "local", "Fallback — Local Qwen"
+                with self._cond:
+                    if self._run_id == rid:
+                        self._reply = ""
+                        self._route_mode = fallback_mode
+                        self._route_note = fallback_note
+                        self._bump_locked()
+            elif pref == "online":
+                with self._cond:
+                    if self._run_id == rid:
+                        self._running = False
+                        self._done = True
+                        self._state = "error"
+                        self._route_mode = "offline"
+                        self._route_note = "Antigravity CLI unavailable"
+                        self._error = "Official Antigravity CLI is unavailable — switch to Auto, Smart, or Offline."
+                        self._bump_locked()
+                return
+            else:
+                fallback_mode, fallback_note = "local", "Antigravity CLI unavailable — Local Qwen"
+
+        sys_prompt = f"You are Pip on local {model}. Reply in 1-2 short plain-text sentences."
+        if web_context:
+            sys_prompt += " Use ONLY [Web results] snippets and cite source briefly."
+
+        if pref == "offline":
+            keep_alive = "30m"
+            active_mode, active_note = "offline", "Offline · Local Qwen"
+        elif pref == "local":
+            keep_alive = "30m"
+            active_mode, active_note = "local", "Local Qwen mode"
+        elif pref == "smart":
+            if not net_online:
+                keep_alive = "30m"
+                active_mode, active_note = "offline", "Smart · Offline (Local Qwen)"
+            elif fallback_mode is not None:
+                keep_alive = "90s"
+                active_mode, active_note = fallback_mode, fallback_note
+            else:
+                keep_alive = "30m"
+                active_mode, active_note = "local", "Smart · Local Qwen"
+        elif pref == "auto" and not net_online:
+            keep_alive = "2m"
+            active_mode, active_note = "offline", "Auto · Offline (Local Qwen)"
+        elif provider == "antigravity":
+            keep_alive = "90s"
+            active_mode = fallback_mode or "local"
+            active_note = fallback_note or "Fallback — Local Qwen"
+        else:
+            keep_alive = "15m"
+            active_mode, active_note = "local", ""
+
+        with self._cond:
+            if self._run_id == rid:
+                self._route_mode = active_mode
+                self._route_note = active_note
+                self._bump_locked()
+
         payload = {
             "model": model,
             "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        f"You are Companion, a concise, warm Windows desktop assistant running locally on {model} "
-                        "via Ollama (127.0.0.1:11434) with faster-whisper voice recognition and Windows WinRT OCR. "
-                        f"If asked what model or AI you run on, answer honestly that you run locally on {model} "
-                        "via Ollama on this PC. Answer briefly in plain text."
-                    ),
-                },
-                {"role": "user", "content": text},
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_content},
             ],
             "stream": True,
             "think": False,
-            "keep_alive": "15m",
-            "options": {"num_ctx": 2048, "num_predict": 220, "num_thread": 4, "temperature": 0.4},
+            "keep_alive": keep_alive,
+            "options": {
+                "num_ctx": 1536 if web_context else 512,
+                "num_predict": 140 if web_context else 80,
+                "num_thread": 4,
+                "temperature": 0.3 if web_context else 0.4,
+            },
         }
         client = self._http_client()
         if client is None:
+            with self._cond:
+                if self._run_id == rid and not cancel.is_set():
+                    self._running = False
+                    self._done = True
+                    self._state = "error"
+                    self._error = "HTTP client unavailable for local Qwen fallback."
+                    self._bump_locked()
             return
         try:
+            t_q0 = time.perf_counter()
+            first_tok_ms: float | None = None
             with client.stream("POST", f"{base}/api/chat", json=payload) as resp:
                 resp.raise_for_status()
                 for line in resp.iter_lines():
@@ -1260,6 +3341,8 @@ class AgentBridgeRuntime:
                     chunk = json.loads(line)
                     tok = ((chunk.get("message") or {}).get("content")) or ""
                     if tok:
+                        if first_tok_ms is None:
+                            first_tok_ms = (time.perf_counter() - t_q0) * 1000.0
                         with self._cond:
                             if self._run_id != rid:
                                 return
@@ -1267,14 +3350,30 @@ class AgentBridgeRuntime:
                             self._bump_locked()
                     if chunk.get("done"):
                         break
+            total_ms = (time.perf_counter() - t_q0) * 1000.0
+            self._record_timing(
+                {
+                    "kind": "chat",
+                    "route_mode": active_mode,
+                    "goal": text[:60],
+                    "first_tok_ms": round(first_tok_ms if first_tok_ms is not None else total_ms, 1),
+                    "total_ms": round(total_ms, 1),
+                }
+            )
+            raw_answer = ""
             with self._cond:
                 if self._run_id == rid:
+                    raw_answer = self._reply.strip()
                     self._running = False
                     self._done = True
                     self._state = "done"
-                    if not self._reply.strip():
+                    if not raw_answer:
                         self._reply = "I'm here — how can I help?"
+                    elif sources and sources.split(",")[0].strip().lower() not in raw_answer.lower():
+                        self._reply = f"{raw_answer} ({sources})"
                     self._bump_locked()
+            if not is_volatile and sources and raw_answer and mem is not None:
+                mem.save(goal=text, answer=raw_answer, source=sources, kind="fact")
         except Exception as exc:
             with self._cond:
                 if self._run_id == rid and not cancel.is_set():
@@ -1291,6 +3390,7 @@ class AgentBridgeRuntime:
     def stop(self) -> dict[str, Any]:
         app = self._ensure_app()
         self._chat_cancel.set()
+        self._queue_cancel.set()
         app.agent.stop()
         overlay = getattr(app, "overlay", None)
         if overlay is not None and hasattr(overlay, "fade_out"):
@@ -1298,7 +3398,9 @@ class AgentBridgeRuntime:
                 overlay.fade_out(delay_s=0.0)
             except Exception:
                 pass
+        restore_system_cursor()
         with self._cond:
+            self._active_goal = ""
             self._running = False
             self._confirm = None
             self._done = True
@@ -1341,7 +3443,10 @@ class AgentBridgeRuntime:
 
 _NOISE_PHRASES = frozenset({
     "you", "thank you", "thanks", "thanks for watching", "bye", "mbc",
-    "blank audio", "silence", "hmm", "uh", "um",
+    "blank audio", "silence", "hmm", "hm", "mm", "uh", "um",
+    "oh", "ah", "eh", "huh", "mhm", "ugh", "cough", "achoo", "ha", "heh",
+    "whoa", "wow", "so", "well", "like", "you know", "right",
+    "yeah", "yep", "yes", "no", "nah", "okay", "ok", "alright", "and then",
 })
 
 
@@ -1366,12 +3471,18 @@ class VoiceRuntime:
         speech_threshold: float = 0.010,
         max_seconds: float = 15.0,
         initial_seq: int = 0,
+        on_speech_hook: Callable[[], None] | None = None,
+        on_transcript_hook: Callable[[str], None] | None = None,
+        on_confirm_voice: Callable[[str], str | None] | None = None,
     ) -> None:
         self.stt = stt
         self.tts = tts if tts is not None else _SpeechRunner()
         self._silence_seconds = silence_seconds
         self._speech_threshold = speech_threshold
         self._max_seconds = max_seconds
+        self._on_speech_hook = on_speech_hook
+        self._on_transcript_hook = on_transcript_hook
+        self._on_confirm_voice = on_confirm_voice
 
         self._lock = threading.Lock()
         self._recording = False
@@ -1561,8 +3672,14 @@ class VoiceRuntime:
     def _begin_auto_stream(self) -> None:
         def _on_speech_start() -> None:
             with self._lock:
-                if self._auto_enabled and not self._auto_paused:
+                active = self._auto_enabled and not self._auto_paused
+                if active:
                     self._auto_hearing = True
+            if active and self._on_speech_hook is not None:
+                try:
+                    self._on_speech_hook()
+                except Exception:
+                    pass
 
         def _on_utterance(audio: Any, rec_rate: int) -> None:
             with self._lock:
@@ -1580,17 +3697,35 @@ class VoiceRuntime:
                 self._auto_transcribing = False
                 if not self._auto_enabled:
                     return
+            # Check active Allow/Decline confirmation BEFORE _NOISE_PHRASES (which filters short "yes"/"no").
+            if not err and text and self._on_confirm_voice is not None:
+                try:
+                    c_res = self._on_confirm_voice(text)
+                except Exception:
+                    c_res = None
+                if c_res in ("allowed", "declined", "unclear"):
+                    if c_res in ("declined", "unclear") and hasattr(self.stt, "resume_auto_listen"):
+                        try:
+                            self.stt.resume_auto_listen()
+                        except Exception:
+                            pass
+                    return
+            with self._lock:
+                if not self._auto_enabled:
+                    return
                 if err:
                     self._auto_error = err
                     should_resume = not self._auto_paused
                 elif _is_noise_transcript(text):
                     should_resume = not self._auto_paused
                 else:
+                    cleaned = text.strip()
                     self._auto_seq += 1
                     cur_seq = self._auto_seq
-                    self._auto_text = text.strip()
+                    self._auto_text = cleaned
                     self._auto_error = ""
                     should_resume = False
+                    prefetch_text = cleaned
 
                     def _watchdog(expected_seq: int = cur_seq) -> None:
                         with self._lock:
@@ -1605,6 +3740,13 @@ class VoiceRuntime:
                     timer = threading.Timer(3.0, _watchdog)
                     timer.daemon = True
                     timer.start()
+            if not should_resume and self._on_transcript_hook is not None and not err and not _is_noise_transcript(text):
+                threading.Thread(
+                    target=self._on_transcript_hook,
+                    args=(prefetch_text,),
+                    name="voice-prefetch",
+                    daemon=True,
+                ).start()
             if should_resume and hasattr(self.stt, "resume_auto_listen"):
                 try:
                     self.stt.resume_auto_listen()
@@ -1614,7 +3756,8 @@ class VoiceRuntime:
         self.stt.start_auto_listen(
             on_speech_start=_on_speech_start,
             on_utterance=_on_utterance,
-            silence_seconds=0.48,
+            silence_seconds=0.36,
+            short_silence_seconds=0.24,
             speech_threshold=0.011,
         )
 
@@ -1697,6 +3840,13 @@ def make_handler(
     bridge = agent_bridge if agent_bridge is not None else AgentBridgeRuntime()
 
     class VoiceHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
             try:
@@ -1726,6 +3876,8 @@ def make_handler(
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path.startswith("/health"):
+                mstats = bridge.memory_stats()
+                rinfo = bridge.route_info
                 self._send_json(
                     200,
                     {
@@ -1734,6 +3886,15 @@ def make_handler(
                         "tts": pyttsx3 is not None,
                         "agent": True,
                         "model": bridge.model_name,
+                        "route_mode": rinfo["route_mode"],
+                        "routing_pref": rinfo["routing_pref"],
+                        "route_note": rinfo["route_note"],
+                        "pip_profile": rinfo["pip_profile"],
+                        "live_screen_active": rinfo["live_screen_active"],
+                        "online": rinfo["online"],
+                        "agy_available": rinfo["agy_available"],
+                        "learned_skills": mstats["count"],
+                        "learned_skills_bytes": mstats["bytes"],
                     },
                 )
             elif self.path.startswith("/mic/auto/status"):
@@ -1744,6 +3905,8 @@ def make_handler(
                 self._send_json(200, {"speaking": runtime.tts.speaking})
             elif self.path.startswith("/agent/status"):
                 self._send_json(200, bridge.status())
+            elif self.path.startswith("/timings"):
+                self._send_json(200, {"timings": bridge.timings()})
             elif self.path.startswith("/agent/stream"):
                 parsed = urlparse(self.path)
                 qs = parse_qs(parsed.query)
@@ -1812,6 +3975,18 @@ def make_handler(
                 self._send_json(200, bridge.confirm(bool(body.get("allow", False))))
             elif self.path.startswith("/agent/resume"):
                 self._send_json(200, bridge.resume())
+            elif self.path.startswith("/mode"):
+                body = self._read_json()
+                res = bridge.set_routing_mode(str(body.get("mode") or ""))
+                if res.get("ok") and body.get("profile"):
+                    prof_res = bridge.set_pip_profile(str(body.get("profile") or ""))
+                    res["pip_profile"] = prof_res.get("pip_profile")
+                    res["live_screen_active"] = prof_res.get("live_screen_active")
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif self.path.startswith("/profile"):
+                body = self._read_json()
+                res = bridge.set_pip_profile(str(body.get("profile") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
             elif self.path.startswith("/shutdown"):
                 srv = self.server
                 self._send_json(200, {"ok": True})
@@ -1823,6 +3998,9 @@ def make_handler(
                         runtime.cancel,
                         runtime.tts.stop,
                         bridge.stop,
+                        bridge.close_antigravity,
+                        bridge.stop_live_screen,
+                        restore_system_cursor,
                         win32_ocr.shutdown_ocr,
                         srv.shutdown,
                     ):
@@ -1851,18 +4029,31 @@ def create_server(
 
 
 def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
+    if sys.platform == "win32":
+        win32_input.ensure_dpi_awareness()
     cfg = load_config()
     stt = OptionalVoiceSTT(
         model_size=cfg.stt_model_size,
         device_index=cfg.mic_device_index,
         gain=cfg.mic_gain,
     )
-    runtime = VoiceRuntime(stt=stt, initial_seq=int(time.time()))
     agent_bridge = AgentBridgeRuntime()
+    runtime = VoiceRuntime(
+        stt=stt,
+        initial_seq=int(time.time()),
+        on_speech_hook=agent_bridge.trigger_live_screen,
+        on_transcript_hook=agent_bridge.prefetch_voice_goal,
+        on_confirm_voice=agent_bridge.handle_voice_confirm,
+    )
+    agent_bridge._on_confirm_hook = runtime.resume_auto
     server = create_server(runtime, host=host, port=port, agent_bridge=agent_bridge)
     print(f"Skydive sidecar listening on http://{host}:{port} (stt={stt.available()}, agent=True)", flush=True)
-    # Pre-warm app graph, Ollama model, Whisper, WinRT OCR, and Windows StartApps cache in parallel.
-    threading.Thread(target=agent_bridge.prewarm, name="agent-prewarm", daemon=True).start()
+    # Pre-warm app graph, Ollama model, Whisper, WinRT OCR, LiveScreenCache, and StartApps in parallel.
+    def _prewarm_and_watch() -> None:
+        agent_bridge.prewarm()
+        agent_bridge.start_live_screen()
+
+    threading.Thread(target=_prewarm_and_watch, name="agent-prewarm", daemon=True).start()
     if stt.available():
         threading.Thread(target=stt.prewarm, name="whisper-prewarm", daemon=True).start()
     win32_ocr.prewarm_ocr()
@@ -1880,6 +4071,9 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
         runtime.stop_auto()
         runtime.cancel()
         runtime.tts.stop()
+        agent_bridge.close_antigravity()
+        agent_bridge.stop_live_screen()
+        restore_system_cursor()
         server.server_close()
 
 

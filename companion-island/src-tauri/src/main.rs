@@ -18,11 +18,16 @@ struct Point {
 }
 
 #[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CaptionPayload {
     text: String,
     heard: String,
     streaming: bool,
     visible: bool,
+    #[serde(default)]
+    badge: String,
+    #[serde(default)]
+    badge_tone: String,
 }
 
 #[derive(Default)]
@@ -61,10 +66,19 @@ fn set_caption(
     heard: String,
     streaming: bool,
     visible: bool,
+    badge: Option<String>,
+    badge_tone: Option<String>,
     app: AppHandle,
     state: State<LatestCaption>,
 ) {
-    let payload = CaptionPayload { text, heard, streaming, visible };
+    let payload = CaptionPayload {
+        text,
+        heard,
+        streaming,
+        visible,
+        badge: badge.unwrap_or_default(),
+        badge_tone: badge_tone.unwrap_or_default(),
+    };
     *state.0.lock().unwrap() = payload.clone();
     let _ = app.emit_to("caption", "caption-state", payload);
     let Some(win) = app.get_webview_window("caption") else { return };

@@ -219,7 +219,12 @@ export function Island({ c, art }: { c: Controller; art: AvatarArt }) {
               {mode === 'idle' && <motion.div className="end right" {...side(1)}>
                 {c.state.queued.length > 0
                   ? <span className="count">{c.state.queued.length}</span>
-                  : c.settings.handsFree && <span className="hf-dot" title="Hands-free voice active" />}
+                  : c.settings.handsFree && (
+                    <span
+                      className={`hf-dot tone-${c.routeMode === 'direct' ? 'direct' : c.routeMode === 'local' ? 'local' : c.routeMode === 'offline' ? 'offline' : 'agy'}`}
+                      title={`${c.pipProfile === 'lite' ? 'Pip Lite (Snapshot)' : 'Pip (Live Screen)'} · Hands-free · ${c.routingPref === 'smart' ? 'Smart' : c.routingPref === 'online' ? 'Online' : c.routingPref === 'offline' || c.routingPref === 'local' ? 'Offline' : 'Auto'} (${c.isOnline ? 'Online' : 'Offline'} · ${c.routeMode === 'direct' ? 'Direct' : c.routeMode === 'local' ? 'Local Qwen' : c.routeMode === 'offline' ? 'Qwen' : 'Helium'})${c.routeNote ? ` — ${c.routeNote}` : ''}`}
+                    />
+                  )}
               </motion.div>}
 
               {mode === 'hover' && <>

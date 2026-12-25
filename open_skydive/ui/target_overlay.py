@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 from ctypes import wintypes
 import sys
@@ -41,12 +42,106 @@ _SUPERSAMPLE = 2
 _GLIDE_S = 0.15
 _FADE_OUT_S = 0.18
 _IDLE_HIDE_S = 2.2
+_MAX_CURSOR_HIDE_S = 10.0
+
+_SPI_SETCURSORS = 0x0057
+_IMAGE_CURSOR = 2
+_SYSTEM_CURSOR_IDS = (
+    32512,  # OCR_NORMAL
+    32513,  # OCR_IBEAM
+    32514,  # OCR_WAIT
+    32515,  # OCR_CROSS
+    32642,  # OCR_SIZENWSE
+    32643,  # OCR_SIZENESW
+    32644,  # OCR_SIZEWE
+    32645,  # OCR_SIZENS
+    32646,  # OCR_SIZEALL
+    32648,  # OCR_NO
+    32649,  # OCR_HAND
+    32650,  # OCR_APPSTARTING
+)
 
 _class_lock = threading.Lock()
 _sigs_configured = False
 _class_registered = False
 _base_image_cache: Image.Image | None = None
 _cache_lock = threading.Lock()
+_sys_cursor_lock = threading.Lock()
+_sys_cursor_hidden = False
+
+
+def hide_system_cursor() -> bool:
+    """Temporarily hide Windows system cursors while Pip's black cursor is visible."""
+    global _sys_cursor_hidden
+    if sys.platform != "win32":
+        return False
+    with _sys_cursor_lock:
+        if _sys_cursor_hidden:
+            return True
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            hinst = kernel32.GetModuleHandleW(None)
+            and_mask = (ctypes.c_ubyte * 128)(*([0xFF] * 128))
+            xor_mask = (ctypes.c_ubyte * 128)()
+            user32.CreateCursor.argtypes = [
+                wintypes.HINSTANCE, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            user32.CreateCursor.restype = wintypes.HANDLE
+            user32.CopyImage.argtypes = [
+                wintypes.HANDLE, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            user32.CopyImage.restype = wintypes.HANDLE
+            user32.SetSystemCursor.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            user32.SetSystemCursor.restype = wintypes.BOOL
+            user32.DestroyCursor.argtypes = [wintypes.HANDLE]
+            user32.DestroyCursor.restype = wintypes.BOOL
+
+            blank = user32.CreateCursor(hinst, 0, 0, 32, 32, and_mask, xor_mask)
+            if not blank:
+                return False
+            applied = False
+            try:
+                for cid in _SYSTEM_CURSOR_IDS:
+                    dup = user32.CopyImage(blank, _IMAGE_CURSOR, 0, 0, 0)
+                    if dup:
+                        if user32.SetSystemCursor(dup, cid):
+                            applied = True
+                        else:
+                            user32.DestroyCursor(dup)
+            finally:
+                user32.DestroyCursor(blank)
+            if applied:
+                _sys_cursor_hidden = True
+            return applied
+        except Exception:
+            return False
+
+
+def restore_system_cursor() -> bool:
+    """Restore the user's original Windows cursors cleanly via SPI_SETCURSORS."""
+    global _sys_cursor_hidden
+    if sys.platform != "win32":
+        return False
+    with _sys_cursor_lock:
+        if not _sys_cursor_hidden:
+            return True
+        try:
+            user32 = ctypes.windll.user32
+            user32.SystemParametersInfoW.argtypes = [
+                wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT,
+            ]
+            user32.SystemParametersInfoW.restype = wintypes.BOOL
+            ok = bool(user32.SystemParametersInfoW(_SPI_SETCURSORS, 0, None, 0))
+            _sys_cursor_hidden = False
+            return ok
+        except Exception:
+            _sys_cursor_hidden = False
+            return False
+
+
+atexit.register(restore_system_cursor)
 
 
 class _WNDCLASSEXW(ctypes.Structure):
@@ -437,11 +532,12 @@ class TargetOverlay:
             self._cond.notify_all()
 
     def close(self) -> None:
-        """Destroy the cursor window cleanly."""
+        """Destroy the cursor window cleanly and always restore the OS cursor."""
         with self._cond:
             self._closing = True
             self._visible = False
             self._cond.notify_all()
+        restore_system_cursor()
 
     def _run_loop(self) -> None:
         user32 = ctypes.windll.user32
@@ -508,6 +604,7 @@ class TargetOverlay:
                     if not self._visible:
                         if shown:
                             user32.ShowWindow(hwnd, SW_HIDE)
+                            restore_system_cursor()
                             shown = False
                             last_was_idle = False
                         self._cond.wait(timeout=5.0)
@@ -520,6 +617,13 @@ class TargetOverlay:
                     ripple_dur = self._ripple_dur
                     fade_at = self._fade_at
                     fade_start = self._fade_start
+                    last_action = self._last_action
+
+                # Safety cap so a hung task can never keep the user's cursor hidden.
+                if fade_start is None and (now - last_action) >= _MAX_CURSOR_HIDE_S:
+                    fade_start = now
+                    with self._cond:
+                        self._fade_start = now
 
                 # Smooth cubic ease-out glide.
                 gt = min(1.0, max(0.0, (now - glide_start) / _GLIDE_S))
@@ -552,6 +656,7 @@ class TargetOverlay:
                             self._fade_start = None
                             self._fade_at = None
                         user32.ShowWindow(hwnd, SW_HIDE)
+                        restore_system_cursor()
                         shown = False
                         last_was_idle = False
                         continue
@@ -588,6 +693,7 @@ class TargetOverlay:
                 user32.ReleaseDC(None, screen_dc)
 
                 if not shown:
+                    hide_system_cursor()
                     user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
                     shown = True
 
@@ -604,6 +710,7 @@ class TargetOverlay:
         except Exception:
             pass
         finally:
+            restore_system_cursor()
             if old_bmp and mem_dc:
                 gdi32.SelectObject(mem_dc, old_bmp)
             if hbmp:

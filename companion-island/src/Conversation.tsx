@@ -49,6 +49,15 @@ export function Conversation({ c }: { c: Controller }) {
   };
   const toggle = (v: 'history' | 'settings') => setView(view === v ? 'chat' : v);
 
+  const activeEngineLabel = (() => {
+    if (c.settings.backend !== 'skydive') return c.model ?? 'Connecting';
+    const pref = c.routingPref === 'local' ? 'offline' : c.routingPref;
+    if (pref === 'offline') return 'Offline · Qwen';
+    if (pref === 'online') return c.isOnline ? 'Online · Helium' : 'Online · No internet';
+    if (pref === 'smart') return c.isOnline ? 'Smart · Qwen + Helium' : 'Smart · Offline (Qwen)';
+    return c.isOnline ? 'Auto · Helium' : 'Auto · Offline (Qwen)';
+  })();
+
   return (
     <div className="panel">
       <header>
@@ -59,14 +68,25 @@ export function Conversation({ c }: { c: Controller }) {
         <Button icon="close" label="Close (Esc)" onClick={c.close} />
         {isDesktop && <Button icon="power" label="Quit Companion" onClick={quitDesktop} />}
         <div className="title">
-          <strong>Companion</strong>
-          <span className={offline ? 'off' : ''}><i />{offline ? 'Model unavailable' : status[activity] ?? c.model ?? 'Connecting'}</span>
+          <strong>{c.settings.backend === 'skydive' && c.pipProfile === 'lite' ? 'Pip Lite' : 'Pip'}</strong>
+          <span className={offline ? 'off' : ''}><i />{offline ? 'Model unavailable' : status[activity] ?? activeEngineLabel}</span>
         </div>
       </header>
 
       <AnimatePresence mode="wait" initial={false}>
         <motion.div key={view} className="body" {...reveal}>
-          {view === 'settings' && <SettingsView s={c.settings} set={c.setSettings} />}
+          {view === 'settings' && (
+            <SettingsView
+              s={c.settings}
+              set={c.setSettings}
+              routingPref={c.routingPref}
+              setRoutingPref={c.setRoutingPref}
+              pipProfile={c.pipProfile}
+              setPipProfile={c.setPipProfile}
+              isOnline={c.isOnline}
+              routeMode={c.routeMode}
+            />
+          )}
           {view === 'history' && (
             <div className="scroll">
               {c.chats.filter(x => x.messages.length).map((x: Chat) => (
@@ -142,7 +162,39 @@ export function Conversation({ c }: { c: Controller }) {
   );
 }
 
-function SettingsView({ s, set }: { s: Settings; set: (p: Partial<Settings>) => void }) {
+const PROFILE_HINTS: Record<'live' | 'lite', string> = {
+  live: 'Event-driven Live Screen keeps UIA, OCR, and a delta-gated RAM frame ready for instant sight.',
+  lite: 'Snapshot trick: zero background screen scanning (0% observer CPU). Captures only on demand.',
+};
+
+const MODE_HINTS: Record<'auto' | 'smart' | 'online' | 'offline', string> = {
+  auto: 'Uses Helium when online; switches to local Qwen when offline or out of quota.',
+  smart: 'Uses local Qwen for quick tasks and Helium for complex or visual ones.',
+  online: 'Uses Antigravity Helium only. Won’t fall back to Qwen or spend paid credits.',
+  offline: 'Runs strictly on local Qwen (Ollama) with zero network access.',
+};
+
+function SettingsView({
+  s, set, routingPref, setRoutingPref, pipProfile, setPipProfile, isOnline, routeMode,
+}: {
+  s: Settings;
+  set: (p: Partial<Settings>) => void;
+  routingPref: Controller['routingPref'];
+  setRoutingPref: Controller['setRoutingPref'];
+  pipProfile: Controller['pipProfile'];
+  setPipProfile: Controller['setPipProfile'];
+  isOnline: boolean;
+  routeMode: Controller['routeMode'];
+}) {
+  const activePref: 'auto' | 'smart' | 'online' | 'offline' =
+    routingPref === 'local' ? 'offline' : routingPref;
+  const liveTag = (() => {
+    if (activePref === 'offline') return 'Local Qwen';
+    if (!isOnline) return 'Offline · Qwen';
+    if (routeMode === 'local') return 'Online · Qwen';
+    if (routeMode === 'direct') return 'Online · Direct';
+    return 'Online · Helium';
+  })();
   const flag = (key: 'reduced' | 'autoHide' | 'dnd' | 'speak' | 'useMic' | 'handsFree', label: string) => (
     <label className="row"><span>{label}</span>
       <input type="checkbox" role="switch" checked={s[key]} onChange={e => set({ [key]: e.target.checked })} />
@@ -166,6 +218,56 @@ function SettingsView({ s, set }: { s: Settings; set: (p: Partial<Settings>) => 
           <option value="skydive">Skydive Agent</option><option value="ollama">Ollama Chat</option><option value="simulated">Simulated</option>
         </select>
       </label>
+      {s.backend === 'skydive' && (
+        <>
+          <div className="seg-group">
+            <div className="seg-head">
+              <span>Screen mode</span>
+              <small>{pipProfile === 'live' ? 'Live Screen' : 'Snapshot'}</small>
+            </div>
+            <div className="seg two" role="group" aria-label="Pip screen mode">
+              {([
+                ['live', 'Pip'],
+                ['lite', 'Pip Lite'],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  aria-pressed={pipProfile === val}
+                  onClick={() => setPipProfile(val)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <small className="hint">{PROFILE_HINTS[pipProfile]}</small>
+          </div>
+          <div className="seg-group">
+            <div className="seg-head">
+              <span>AI routing</span>
+              <small>{liveTag}</small>
+            </div>
+            <div className="seg" role="group" aria-label="AI routing mode">
+              {([
+                ['auto', 'Auto'],
+                ['smart', 'Smart'],
+                ['online', 'Online'],
+                ['offline', 'Offline'],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  aria-pressed={activePref === val}
+                  onClick={() => setRoutingPref(val)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <small className="hint">{MODE_HINTS[activePref]}</small>
+          </div>
+        </>
+      )}
       {(s.backend === 'ollama' || s.backend === 'skydive') && <>
         <label className="row"><span>Address</span><input value={s.url} onChange={e => set({ url: e.target.value })} /></label>
         <label className="row"><span>Model</span><input value={s.model} placeholder="First Gemma found" onChange={e => set({ model: e.target.value })} /></label>

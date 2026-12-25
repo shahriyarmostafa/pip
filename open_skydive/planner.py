@@ -28,16 +28,16 @@ _CODE_FENCE_RE = re.compile(
 )
 
 _SYSTEM_PROMPT = (
-    'Windows UI agent. Reply ONLY minimal JSON: {"actions":[...],"done":true}\n'
-    f"Types: {', '.join(SUPPORTED_ACTION_TYPES)}.\n"
-    "Fields: click/double_click/right_click/hover(target_id|x,y); type(target_id?,text); "
+    'Windows UI agent. Reply ONLY minimal JSON: {"actions":[...],"done":false}\n'
+    f"Types: {', '.join(t for t in SUPPORTED_ACTION_TYPES if t != 'hover')}.\n"
+    "Fields: click/double_click/right_click(target_id|x,y); type(target_id?,text); "
     "hotkey(keys); scroll(direction,amount); open_app(app); focus_window(window_title); "
     "minimize_window(window_title?); maximize_window(window_title?); close_window(window_title?); "
     "wait(seconds); ask_user(question); done(message).\n"
-    'Ex1: {"actions":[{"type":"click","target_id":1}],"done":true}\n'
-    'Ex2: {"actions":[{"type":"type","target_id":2,"text":"hello"}],"done":true}\n'
-    'Ex3: {"actions":[{"type":"open_app","app":"spotify"}],"done":true}\n'
-    'Rules: omit thought/speak; use observed target_id; NEVER use close_window for browser tabs (use ctrl+w for one tab); never invent target_id not in Elements; if unsure, use ask_user; add "requires_confirm":true only for delete/send/shell; ignore Companion overlay.'
+    'Ex1: {"actions":[{"type":"click","target_id":1}],"done":false}\n'
+    'Ex2: {"actions":[{"type":"type","target_id":2,"text":"hello"},{"type":"hotkey","keys":["enter"]}],"done":true}\n'
+    'Ex3: {"actions":[{"type":"open_app","app":"spotify"}],"done":false}\n'
+    'Rules: Output compact single-line JSON (no spaces/newlines); omit thought/speak; NEVER use hover (click moves pointer automatically); if target app is already active in Win:, DO NOT call open_app or focus_window — act directly; finish in ONE turn when possible by batching up to 5 actions and setting "done":true on the final action — never spend an extra turn just to confirm Done; never emit a standalone wait by itself; for websites/YouTube search prefer open_app with a direct https:// URL + done:true; to mute/unmute a browser video/tab use hotkey ["m"] or ["ctrl","m"] + done:true; set "done":false only when observation of a new page is required; use observed target_id; NEVER use close_window for browser tabs (use ctrl+w for one tab); never invent target_id not in Elements; if unsure, use ask_user; add "requires_confirm":true only for delete/send/shell; ignore Companion overlay.'
 )
 
 
@@ -87,12 +87,12 @@ def _format_elements(obs: Observation, shield: PrivacyShield) -> str:
     lines: list[str] = []
     for el in filtered:
         cx, cy = el.rect.center
-        name = el.name if len(el.name) <= 60 else f"{el.name[:57]}..."
-        parts = [f"  [{el.id}] {el.role} {name!r} @({cx},{cy})"]
+        name = el.name if len(el.name) <= 44 else f"{el.name[:41]}..."
+        parts = [f"[{el.id}] {el.role} {name!r} @({cx},{cy})"]
         if el.state:
             parts.append(f"st={el.state!r}")
         if el.value:
-            val = el.value if len(el.value) <= 60 else f"{el.value[:57]}..."
+            val = el.value if len(el.value) <= 44 else f"{el.value[:41]}..."
             parts.append(f"val={val!r}")
         lines.append(" ".join(parts))
     return "\n".join(lines)
@@ -150,7 +150,10 @@ def build_messages(
                 sections.append(f"Open: {summary}")
     except Exception:
         pass
-    sections.append(f"Elements ({len(obs.elements)}):\n{_format_elements(obs, shield)}")
+    if obs.elements:
+        sections.append(f"Elements ({len(obs.elements)}):\n{_format_elements(obs, shield)}")
+    else:
+        sections.append("Elements (0):\n  (none) — do NOT use target_id; use ask_user or open_app.")
 
     user_text = "\n".join(sections)
 
@@ -275,6 +278,16 @@ def parse_plan_response(raw_text: str, max_actions: int = 5) -> PlanResponse:
         raise ValueError("Planner 'actions' must be a list")
 
     validated = [_parse_action(item) for item in raw_actions]
+    cleaned_actions = [
+        a
+        for a in validated
+        if not (
+            (a.type == "focus_window" and not (a.window_title or "").strip())
+            or (a.type == "wait" and (a.seconds is None or a.seconds < 0))
+        )
+    ]
+    if cleaned_actions:
+        validated = cleaned_actions
     cap = max(0, max_actions)
 
     thought = data.get("thought", "")

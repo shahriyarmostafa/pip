@@ -6,15 +6,24 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
+import re
 import time
 from urllib.parse import urlparse
 from typing import Any
 
 import httpx
 
+from open_skydive.antigravity_client import (
+    AntigravityError,
+    AntigravityOfflineError,
+    AntigravityQuotaError,
+    ConnectivityCache,
+)
 from open_skydive.config import AppConfig
 from open_skydive.models import SUPPORTED_ACTION_TYPES
 from open_skydive.privacy import AuditLogger
+
+_OLLAMA_PLAN_ACTION_TYPES = [t for t in SUPPORTED_ACTION_TYPES if t != "hover"]
 
 _OLLAMA_PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -26,7 +35,7 @@ _OLLAMA_PLAN_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "type": {"type": "string", "enum": list(SUPPORTED_ACTION_TYPES)},
+                    "type": {"type": "string", "enum": _OLLAMA_PLAN_ACTION_TYPES},
                     "target_id": {"type": "integer"},
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
@@ -207,6 +216,108 @@ def _validate_ollama_url(url: str) -> str:
     return clean
 
 
+_COMPLEX_MULTI_RE = re.compile(
+    r"\b(?:and\s+then|after\s+that|step\s+by\s+step|multiple)\b|;|(?:^|\s)\d+\.\s+",
+    re.IGNORECASE,
+)
+_COMPLEX_REASONING_RE = re.compile(
+    r"\b(?:explain|compare|analy[sz]e|debug|refactor|implement|summarize|design|architect|"
+    r"difference\s+between|pros\s+and\s+cons|write\s+(?:a|an|the)?\s*(?:code|script|function|essay|email|plan|summary)|"
+    r"why\s+does|how\s+does|help\s+me)\b",
+    re.IGNORECASE,
+)
+_COMPLEX_VISUAL_RE = re.compile(
+    r"\b(?:on\s+my\s+screen|see\s+(?:my|the)\s+screen|what\s+do\s+you\s+see|screenshot|icon|image|chart|color|colour|describe)\b",
+    re.IGNORECASE,
+)
+
+
+def is_complex_prompt(text: str) -> bool:
+    """Return True when a prompt benefits from Antigravity Helium over fast local Qwen."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if len(clean.split()) >= 20 or len(clean) >= 135:
+        return True
+    return bool(
+        _COMPLEX_MULTI_RE.search(clean)
+        or _COMPLEX_REASONING_RE.search(clean)
+        or _COMPLEX_VISUAL_RE.search(clean)
+    )
+
+
+def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
+    for msg in reversed(messages):
+        if str(msg.get("role") or "").strip().lower() != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            return "\n".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        return str(content or "")
+    return ""
+
+
+def _extract_goal_line(user_text: str) -> str:
+    for line in (user_text or "").splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("goal:"):
+            return stripped[5:].strip()
+    return (user_text or "").strip()
+
+
+def _strip_images_from_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip image_url parts so text-only local Ollama models never receive HTTP 400."""
+    cleaned: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            texts: list[str] = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    txt = str(part.get("text") or "")
+                    if txt:
+                        texts.append(txt)
+                elif not isinstance(part, dict):
+                    texts.append(str(part))
+            cleaned.append({**msg, "content": "\n".join(texts)})
+        else:
+            cleaned.append(msg)
+    return cleaned
+
+
+def _trim_elements_for_local(messages: list[dict[str, Any]], max_elements: int = 16) -> list[dict[str, Any]]:
+    """Trim the Elements (N): list in the last user message so local Qwen stays fast on CPU."""
+    trimmed: list[dict[str, Any]] = []
+    for msg in messages:
+        if str(msg.get("role") or "").strip().lower() != "user" or not isinstance(msg.get("content"), str):
+            trimmed.append(msg)
+            continue
+        text = msg["content"]
+        marker = "Elements ("
+        idx = text.find(marker)
+        if idx < 0:
+            trimmed.append(msg)
+            continue
+        head_end = text.find("\n", idx)
+        if head_end < 0:
+            trimmed.append(msg)
+            continue
+        prefix = text[:idx]
+        lines = text[head_end + 1 :].splitlines()
+        el_lines = [ln for ln in lines if ln.startswith("[")]
+        if len(el_lines) <= max_elements:
+            trimmed.append(msg)
+            continue
+        kept = el_lines[:max_elements]
+        new_content = f"{prefix}Elements ({len(kept)}):\n" + "\n".join(kept)
+        trimmed.append({**msg, "content": new_content})
+    return trimmed
+
+
 def _convert_messages_for_ollama(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
     for msg in messages:
@@ -249,11 +360,17 @@ class OpenRouterClient:
         state_dir: Path,
         audit: AuditLogger | None = None,
         http_client: httpx.Client | None = None,
+        antigravity_client: Any = None,
+        connectivity: Any = None,
     ) -> None:
         self._config = config
         self._api_key = api_key.strip()
         self._state_dir = Path(state_dir)
         self._audit = audit
+        self._antigravity_client = antigravity_client
+        self._connectivity = connectivity if connectivity is not None else ConnectivityCache()
+        self.last_route_mode: str = "local"
+        self.last_route_reason: str = ""
         self._owns_client = http_client is None
         self._http_client = (
             http_client
@@ -429,10 +546,15 @@ class OpenRouterClient:
             }
         )
 
-    def _chat_ollama(self, messages: list[dict[str, Any]], vision: bool) -> tuple[str, str]:
+    def _chat_ollama(
+        self,
+        messages: list[dict[str, Any]],
+        vision: bool,
+        keep_alive: str = "15m",
+    ) -> tuple[str, str]:
         url = self._ollama_url("/api/chat")
         model_name = str(getattr(self._config, "ollama_model", "gemma4:e2b") or "gemma4:e2b").strip()
-        ollama_messages = _convert_messages_for_ollama(messages)
+        ollama_messages = _convert_messages_for_ollama(_trim_elements_for_local(messages, max_elements=16))
         body = json.dumps(
             {
                 "model": model_name,
@@ -440,10 +562,10 @@ class OpenRouterClient:
                 "stream": False,
                 "think": False,
                 "format": _OLLAMA_PLAN_SCHEMA,
-                "keep_alive": "15m",
+                "keep_alive": keep_alive,
                 "options": {
-                    "num_ctx": 2048,
-                    "num_predict": 200,
+                    "num_ctx": 1024,
+                    "num_predict": 96,
                     "num_thread": 4,
                     "temperature": 0.1,
                     "repeat_penalty": 1.15,
@@ -485,6 +607,165 @@ class OpenRouterClient:
         self._audit_ollama_call(model_name, vision, resp.status_code, req_bytes, resp_bytes)
         return content, f"ollama/{model_name}"
 
+    def _audit_antigravity_call(
+        self,
+        model_id: str,
+        vision: bool,
+        status: str,
+        response_bytes: int,
+    ) -> None:
+        if self._audit is None:
+            return
+        self._audit.record(
+            {
+                "event": "antigravity_chat",
+                "model": model_id,
+                "mode": "vision" if vision else "text",
+                "status": status,
+                "response_bytes": response_bytes,
+            }
+        )
+
+    def _chat_antigravity(self, messages: list[dict[str, Any]], vision: bool) -> tuple[str, str]:
+        pref = str(getattr(self._config, "routing_mode", "auto") or "auto").strip().lower()
+        if pref == "offline":
+            self.last_route_mode = "offline"
+            self.last_route_reason = "Offline mode"
+            return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="5m")
+        if pref == "local":
+            self.last_route_mode = "local"
+            self.last_route_reason = "Local Qwen mode"
+            return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="5m")
+
+        agy = self._antigravity_client
+        conn = self._connectivity
+        online = bool(conn.cached_online() if hasattr(conn, "cached_online") else conn.is_online())
+
+        if pref == "online":
+            if not online:
+                self.last_route_mode = "offline"
+                self.last_route_reason = "Offline — Online mode requires internet"
+                raise NoFreeModelError(
+                    "You appear offline — Online mode requires internet. Switch to Auto, Smart, or Offline for local Qwen."
+                )
+            if agy is None or not agy.available():
+                self.last_route_mode = "offline"
+                self.last_route_reason = "Antigravity CLI unavailable"
+                raise NoFreeModelError(
+                    "Official Antigravity CLI is unavailable — switch to Auto, Smart, or Offline."
+                )
+            model_id = str(getattr(agy, "model", "gemini-helium-low") or "gemini-helium-low")
+            try:
+                content = agy.plan_desktop_json(messages)
+                if isinstance(content, str) and content.strip():
+                    self._connectivity.mark(True)
+                    self.last_route_mode = "antigravity"
+                    self.last_route_reason = "Online · Antigravity"
+                    self._audit_antigravity_call(model_id, vision, "SUCCESS", len(content.encode("utf-8")))
+                    return content, f"antigravity/{model_id}"
+                self._audit_antigravity_call(model_id, vision, "empty_content", 0)
+                raise NoFreeModelError("Antigravity returned empty response — try again or switch mode.")
+            except AntigravityQuotaError as exc:
+                self.last_route_mode = "antigravity"
+                self.last_route_reason = "Antigravity quota reached"
+                self._audit_antigravity_call(model_id, vision, "quota_exceeded", 0)
+                raise NoFreeModelError(
+                    "Antigravity quota reached — switch to Auto, Smart, or Offline to use local Qwen (paid overages stay off)."
+                ) from exc
+            except AntigravityOfflineError as exc:
+                self._connectivity.mark(False)
+                self.last_route_mode = "offline"
+                self.last_route_reason = "Offline"
+                self._audit_antigravity_call(model_id, vision, "offline", 0)
+                raise NoFreeModelError(
+                    "Antigravity unreachable (offline) — switch to Auto or Offline for local Qwen."
+                ) from exc
+            except AntigravityError as exc:
+                self._audit_antigravity_call(model_id, vision, "error", 0)
+                raise NoFreeModelError(f"Antigravity error: {exc}") from exc
+
+        if pref == "smart":
+            user_text = _extract_last_user_text(messages)
+            goal_text = _extract_goal_line(user_text)
+            has_feedback = "Last feedback:" in user_text
+            use_helium = bool(vision or has_feedback or is_complex_prompt(goal_text))
+            if not use_helium:
+                self.last_route_mode = "local"
+                self.last_route_reason = "Smart · Local Qwen"
+                return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="30m")
+            if not online:
+                self.last_route_mode = "offline"
+                self.last_route_reason = "Smart · Offline (Local Qwen)"
+                return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="2m")
+            if agy is not None and agy.available():
+                model_id = str(getattr(agy, "model", "gemini-helium-low") or "gemini-helium-low")
+                try:
+                    content = agy.plan_desktop_json(messages)
+                    if isinstance(content, str) and content.strip():
+                        self._connectivity.mark(True)
+                        self.last_route_mode = "antigravity"
+                        self.last_route_reason = "Smart · Antigravity"
+                        self._audit_antigravity_call(model_id, vision, "SUCCESS", len(content.encode("utf-8")))
+                        return content, f"antigravity/{model_id}"
+                    self.last_route_mode = "local"
+                    self.last_route_reason = "Smart fallback — Local Qwen"
+                    self._audit_antigravity_call(model_id, vision, "empty_content", 0)
+                except AntigravityQuotaError:
+                    self.last_route_mode = "local"
+                    self.last_route_reason = "Antigravity quota reached — using local Qwen"
+                    self._audit_antigravity_call(model_id, vision, "quota_fallback", 0)
+                except AntigravityOfflineError:
+                    self._connectivity.mark(False)
+                    self.last_route_mode = "offline"
+                    self.last_route_reason = "Smart · Offline (Local Qwen)"
+                    self._audit_antigravity_call(model_id, vision, "offline_fallback", 0)
+                except AntigravityError:
+                    self.last_route_mode = "local"
+                    self.last_route_reason = "Smart fallback — Local Qwen"
+                    self._audit_antigravity_call(model_id, vision, "error_fallback", 0)
+                return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="90s")
+            self.last_route_mode = "local"
+            self.last_route_reason = "Smart · Local Qwen"
+            return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="90s")
+
+        # Default: Auto mode checks online/offline first, uses Antigravity when online and Local Qwen when offline.
+        if not online:
+            self.last_route_mode = "offline"
+            self.last_route_reason = "Auto · Offline (Local Qwen)"
+            return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="2m")
+
+        if agy is not None and agy.available():
+            model_id = str(getattr(agy, "model", "gemini-helium-low") or "gemini-helium-low")
+            try:
+                content = agy.plan_desktop_json(messages)
+                if isinstance(content, str) and content.strip():
+                    self._connectivity.mark(True)
+                    self.last_route_mode = "antigravity"
+                    self.last_route_reason = ""
+                    self._audit_antigravity_call(model_id, vision, "SUCCESS", len(content.encode("utf-8")))
+                    return content, f"antigravity/{model_id}"
+                self.last_route_mode = "local"
+                self.last_route_reason = "Antigravity fallback — using local Qwen"
+                self._audit_antigravity_call(model_id, vision, "empty_content", 0)
+            except AntigravityQuotaError:
+                self.last_route_mode = "local"
+                self.last_route_reason = "Antigravity quota reached — using local Qwen"
+                self._audit_antigravity_call(model_id, vision, "quota_fallback", 0)
+            except AntigravityOfflineError:
+                self._connectivity.mark(False)
+                self.last_route_mode = "offline"
+                self.last_route_reason = "Offline — using local Qwen"
+                self._audit_antigravity_call(model_id, vision, "offline_fallback", 0)
+            except AntigravityError:
+                self.last_route_mode = "local"
+                self.last_route_reason = "Antigravity fallback — using local Qwen"
+                self._audit_antigravity_call(model_id, vision, "error_fallback", 0)
+            return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="90s")
+
+        self.last_route_mode = "local"
+        self.last_route_reason = "Antigravity CLI unavailable — using local Qwen"
+        return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="90s")
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -492,12 +773,18 @@ class OpenRouterClient:
         override_budget: bool = False,
         max_attempts: int = 4,
     ) -> tuple[str, str]:
-        """Send a chat completion via local Ollama, hybrid fallback, or OpenRouter :free pool."""
+        """Send a chat completion via Antigravity CLI (lazy Qwen fallback), local Ollama, hybrid, or OpenRouter :free."""
         provider = str(getattr(self._config, "llm_provider", "openrouter") or "openrouter").strip().lower()
+        if provider == "antigravity":
+            return self._chat_antigravity(messages, vision)
         if provider == "ollama":
+            self.last_route_mode = "local"
+            self.last_route_reason = ""
             return self._chat_ollama(messages, vision)
         if provider == "hybrid":
             try:
+                self.last_route_mode = "local"
+                self.last_route_reason = ""
                 return self._chat_ollama(messages, vision)
             except NoFreeModelError:
                 pass

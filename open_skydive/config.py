@@ -62,6 +62,9 @@ class AppConfig:
     auto_listen: bool = True
     auto_submit_voice: bool = True
     llm_provider: str = "openrouter"
+    antigravity_model: str = "gemini-helium-low"
+    routing_mode: str = "auto"
+    pip_profile: str = "live"
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "gemma4:e2b"
     active_avatar: str = "sakura"

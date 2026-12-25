@@ -144,6 +144,14 @@ button.row span { max-width: 100%; white-space: nowrap; overflow: hidden; text-o
 .row input:not([type]), .row select { background: var(--raised); border: 0; border-radius: 9px; padding: 5px 9px; min-width: 0; width: 200px; }
 .row select { width: 130px; }
 .row select option { background: Canvas; color: CanvasText; }
+.seg-group { display: flex; flex-direction: column; gap: 6px; padding: 2px 0; }
+.seg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.seg-head small { color: var(--dim); font-size: 11.5px; }
+.seg { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; padding: 3px; border-radius: 12px; background: var(--raised); border: 1px solid var(--line); }
+.seg.two { grid-template-columns: repeat(2, 1fr); }
+.seg button { border: 0; border-radius: 9px; padding: 5px 4px; font-size: 12px; font-weight: 500; color: var(--dim); background: transparent; cursor: pointer; transition: background .16s cubic-bezier(.23, 1, .32, 1), color .16s ease, box-shadow .16s ease; }
+.seg button:hover { color: var(--text); }
+.seg button[aria-pressed="true"] { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 4px rgba(0, 0, 0, .28), inset 0 0 0 1px var(--line); }
 input[type="checkbox"] { appearance: none; width: 36px; height: 21px; border-radius: 20px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); position: relative; cursor: pointer; flex: none; margin: 0; transition: background .2s; }
 input[type="checkbox"]::after { content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%; background: var(--dim); transition: transform .25s cubic-bezier(.3, 1.4, .5, 1); }
 input[type="checkbox"]:checked { background: var(--accent); }
@@ -159,10 +167,21 @@ input[type="checkbox"]:checked::after { transform: translateX(15px); background:
 .chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .slots { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
 .hf-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-right: 6px; box-shadow: 0 0 8px var(--accent); opacity: .9; }
+.hf-dot.tone-direct { background: #7dd3fc; box-shadow: 0 0 8px rgba(125, 211, 252, .8); }
+.hf-dot.tone-agy { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.hf-dot.tone-local { background: #fbbf24; box-shadow: 0 0 8px rgba(251, 191, 36, .75); }
+.hf-dot.tone-offline { background: var(--dim); box-shadow: none; opacity: .75; }
 .caption-stage { position: fixed; top: 76px; right: 24px; width: 340px; max-width: calc(100vw - 32px); pointer-events: none; z-index: 4; display: flex; flex-direction: column; align-items: flex-end; }
 .caption-stage.standalone { inset: 0; top: 0; right: 0; width: 100%; max-width: none; padding: 8px 12px; }
 .side-caption { max-width: 100%; text-align: right; background: transparent; pointer-events: none; display: flex; flex-direction: column; gap: 4px; }
+.side-caption-meta { display: flex; align-items: center; justify-content: flex-end; gap: 7px; flex-wrap: wrap; }
 .side-caption-heard { font-size: 12px; font-weight: 500; font-style: italic; color: rgba(245, 246, 250, .78); text-shadow: 0 1px 8px rgba(0, 0, 0, .92), 0 0 2px rgba(0, 0, 0, .98); overflow-wrap: anywhere; }
+.side-caption-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; letter-spacing: .01em; color: var(--text); background: color-mix(in srgb, var(--surface) 78%, transparent); border: 1px solid var(--line); backdrop-filter: blur(8px); flex: none; }
+.side-caption-badge i { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: none; }
+.side-caption-badge.tone-direct i { background: #7dd3fc; }
+.side-caption-badge.tone-agy i { background: var(--accent); }
+.side-caption-badge.tone-local i { background: #fbbf24; }
+.side-caption-badge.tone-offline i { background: var(--dim); }
 .side-caption-text { font-size: 16px; font-weight: 600; line-height: 1.42; color: #fff; white-space: pre-wrap; overflow-wrap: anywhere; text-shadow: 0 1px 10px rgba(0, 0, 0, .94), 0 0 3px rgba(0, 0, 0, .98), 0 2px 18px rgba(0, 0, 0, .7); }
 .side-caption-caret { display: inline-block; width: 6px; height: 14px; margin-left: 4px; vertical-align: -2px; border-radius: 2px; background: var(--accent); animation: caret 1s ease-in-out infinite; }
 .slots label { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 2px; border-radius: 10px; background: var(--raised); cursor: pointer; }

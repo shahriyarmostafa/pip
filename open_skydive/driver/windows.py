@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from collections.abc import Callable
 from ctypes import wintypes
+from typing import Any
 
 from open_skydive.driver import win32_capture, win32_input, win32_ocr, win32_uia
 from open_skydive.driver.base import PlatformDriver
@@ -301,9 +302,13 @@ class WindowsDriver(PlatformDriver):
     def __init__(
         self,
         on_before_pointer: Callable[[int, int], None] | None = None,
+        on_before_hover: Callable[[int, int], None] | None = None,
         init_dpi: bool = True,
+        live_cache: Any = None,
     ) -> None:
         self._on_before_pointer = on_before_pointer
+        self._on_before_hover = on_before_hover
+        self._live_cache = live_cache
         self._kill_switch = win32_input.KillSwitch()
         if init_dpi:
             win32_input.ensure_dpi_awareness()
@@ -324,43 +329,73 @@ class WindowsDriver(PlatformDriver):
         window = win32_uia.get_active_window_info()
         if win32_uia.is_overlay_window(window):
             window = win32_uia.get_top_desktop_window_info()
-        elements = win32_uia.extract_interactive_elements(window.hwnd, max_nodes=max_nodes)
-        if (
-            sys.platform == "win32"
-            and isinstance(window.process_name, str)
-            and window.rect.right > window.rect.left
-            and window.rect.bottom > window.rect.top
-            and (
-                len(elements) <= 10
-                or window.process_name.strip().lower() in _OCR_ENRICH_PROCESSES
-            )
-        ):
-            try:
-                budget = max(0, 16 - len(elements))
-                if budget > 0:
-                    seen_names = {el.name.strip().lower() for el in elements if el.name.strip()}
-                    ocr_els = win32_ocr.extract_ocr_elements(
-                        window.rect,
-                        start_id=len(elements) + 1,
-                        max_items=budget,
+        elements: list[UIElement] | None = None
+        cached_hash = ""
+        if self._live_cache is not None:
+            snap = self._live_cache.get_fresh(window.hwnd, window.title, window.rect)
+            if snap is not None:
+                elements = list(snap.elements)
+                cached_hash = str(snap.region_hash or "")
+                if not include_screenshot:
+                    return Observation(
+                        window=window,
+                        elements=elements,
+                        image_jpeg=None,
+                        image_size=None,
+                        region_hash=cached_hash,
+                        used_vision=False,
                     )
-                    for el in ocr_els:
-                        key = el.name.strip().lower()
-                        if key and key not in seen_names:
-                            seen_names.add(key)
-                            elements.append(
-                                UIElement(
-                                    id=len(elements) + 1,
-                                    role=el.role,
-                                    name=el.name,
-                                    rect=el.rect,
-                                    state=el.state,
-                                    value=el.value,
-                                    is_password=el.is_password,
+                cached_jpeg = getattr(snap, "image_jpeg", None)
+                if cached_jpeg:
+                    return Observation(
+                        window=window,
+                        elements=elements,
+                        image_jpeg=cached_jpeg,
+                        image_size=getattr(snap, "image_size", None),
+                        region_hash=cached_hash,
+                        used_vision=True,
+                    )
+        if elements is None:
+            elements = win32_uia.extract_interactive_elements(window.hwnd, max_nodes=max_nodes)
+            if (
+                sys.platform == "win32"
+                and isinstance(window.process_name, str)
+                and window.rect.right > window.rect.left
+                and window.rect.bottom > window.rect.top
+                and (
+                    len(elements) <= 10
+                    or window.process_name.strip().lower() in _OCR_ENRICH_PROCESSES
+                )
+            ):
+                try:
+                    is_ocr_proc = window.process_name.strip().lower() in _OCR_ENRICH_PROCESSES
+                    total_cap = max(max_nodes, 28)
+                    budget = max(12, total_cap - len(elements)) if is_ocr_proc else max(0, 16 - len(elements))
+                    ocr_cap = min(budget, 14)
+                    if ocr_cap > 0:
+                        seen_names = {el.name.strip().lower() for el in elements if el.name.strip()}
+                        ocr_els = win32_ocr.extract_ocr_elements(
+                            window.rect,
+                            start_id=len(elements) + 1,
+                            max_items=ocr_cap,
+                        )
+                        for el in ocr_els:
+                            key = el.name.strip().lower()
+                            if key and key not in seen_names:
+                                seen_names.add(key)
+                                elements.append(
+                                    UIElement(
+                                        id=len(elements) + 1,
+                                        role=el.role,
+                                        name=el.name,
+                                        rect=el.rect,
+                                        state=el.state,
+                                        value=el.value,
+                                        is_password=el.is_password,
+                                    )
                                 )
-                            )
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
         image_jpeg: bytes | None = None
         image_size: tuple[int, int] | None = None
@@ -399,8 +434,22 @@ class WindowsDriver(PlatformDriver):
         if self._on_before_pointer is not None:
             self._on_before_pointer(x, y)
 
+    def _notify_hover(self, x: int, y: int) -> None:
+        if self._on_before_hover is not None:
+            self._on_before_hover(x, y)
+        elif self._on_before_pointer is not None:
+            self._on_before_pointer(x, y)
+
     def execute(self, action: Action, elements: list[UIElement]) -> None:
         kind = action.type
+        mutated = kind not in ("wait", "ask_user", "done")
+        try:
+            self._execute_inner(kind, action, elements)
+        finally:
+            if mutated and self._live_cache is not None:
+                self._live_cache.invalidate()
+
+    def _execute_inner(self, kind: str, action: Action, elements: list[UIElement]) -> None:
         if kind == "click":
             x, y = _resolve_target_point(action, elements)
             self._notify_pointer(x, y)
@@ -415,7 +464,7 @@ class WindowsDriver(PlatformDriver):
             win32_input.mouse_click(x, y, button="right", double=False)
         elif kind == "hover":
             x, y = _resolve_target_point(action, elements)
-            self._notify_pointer(x, y)
+            self._notify_hover(x, y)
             win32_input.mouse_move(x, y)
         elif kind == "drag":
             if action.x is None or action.y is None or action.end_x is None or action.end_y is None:

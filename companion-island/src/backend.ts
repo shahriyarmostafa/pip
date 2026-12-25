@@ -42,20 +42,56 @@ export interface ConfirmPrompt {
   actions: string[];
 }
 
+export type RouteMode = 'direct' | 'antigravity' | 'local' | 'offline';
+export type RoutingPref = 'auto' | 'smart' | 'online' | 'offline' | 'local';
+export type PipProfile = 'live' | 'lite';
+
+export interface RouteStatus {
+  routeMode?: RouteMode;
+  routingPref?: RoutingPref;
+  routeNote?: string;
+  pipProfile?: PipProfile;
+  liveScreenActive?: boolean;
+  online?: boolean;
+}
+
 export function skydive(
   sidecarUrl: string,
   fallbackOllamaUrl: string,
   model: string,
   onConfirm?: (prompt: ConfirmPrompt | null) => void,
+  onRouteChange?: (info: RouteStatus) => void,
 ): Backend {
   const base = sidecarUrl.replace(/\/+$/, '');
   const fallback = ollama(fallbackOllamaUrl, model);
+  const emitRoute = (j: {
+    route_mode?: string; routing_pref?: string; route_note?: string;
+    pip_profile?: string; live_screen_active?: boolean; online?: boolean;
+  }) => {
+    if (!onRouteChange) return;
+    if (
+      !j.route_mode && !j.routing_pref && j.route_note === undefined
+      && !j.pip_profile && j.live_screen_active === undefined && j.online === undefined
+    ) return;
+    onRouteChange({
+      routeMode: j.route_mode as RouteMode | undefined,
+      routingPref: j.routing_pref as RoutingPref | undefined,
+      routeNote: j.route_note,
+      pipProfile: j.pip_profile as PipProfile | undefined,
+      liveScreenActive: j.live_screen_active,
+      online: j.online,
+    });
+  };
   return {
     async health() {
       try {
         const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(2000) });
         if (r.ok) {
-          const j = await r.json() as { agent?: boolean; model?: string };
+          const j = await r.json() as {
+            agent?: boolean; model?: string; route_mode?: string; routing_pref?: string; route_note?: string;
+            pip_profile?: string; live_screen_active?: boolean; online?: boolean;
+          };
+          emitRoute(j);
           if (j.agent) return `Skydive · ${j.model || model || 'gemma4:e2b'}`;
         }
       } catch { /* fall through to Ollama */ }
@@ -65,7 +101,11 @@ export function skydive(
       const lastUser = [...history].reverse().find(m => m.role === 'user')?.content?.trim() || '';
       if (!lastUser) return;
 
-      let startRes: { ok?: boolean; run_id?: number; instant_reply?: string | null; error?: string };
+      let startRes: {
+        ok?: boolean; run_id?: number; instant_reply?: string | null; error?: string;
+        route_mode?: string; routing_pref?: string; route_note?: string;
+        pip_profile?: string; live_screen_active?: boolean; online?: boolean;
+      };
       try {
         const r = await fetch(`${base}/agent/run`, {
           method: 'POST',
@@ -75,6 +115,7 @@ export function skydive(
         });
         if (!r.ok) throw new Error(`sidecar ${r.status}`);
         startRes = await r.json();
+        emitRoute(startRes);
       } catch (e) {
         if (signal.aborted) throw e;
         onConfirm?.(null);
@@ -100,8 +141,14 @@ export function skydive(
         confirm: ConfirmPrompt | null;
         done: boolean;
         error: string;
+        route_mode?: string;
+        routing_pref?: string;
+        route_note?: string;
+        pip_profile?: string;
+        live_screen_active?: boolean;
       }) {
         if (myRunId && st.run_id !== myRunId) return 'stop' as const;
+        emitRoute(st);
         onConfirm?.(st.confirm ?? null);
 
         while (shownSteps < st.steps.length) {

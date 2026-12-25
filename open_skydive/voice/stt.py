@@ -11,7 +11,7 @@ from typing import Any
 
 _INSTALL_HINT = "Optional voice dependencies not installed. Run: pip install -e .[voice]"
 _DEFAULT_INITIAL_PROMPT = (
-    "Windows desktop voice commands: Antigravity, Microsoft Edge, Chrome, YouTube, Instagram, Reels, "
+    "Hey Pip, Pip, Windows desktop voice commands: Antigravity, Microsoft Edge, Chrome, YouTube, Instagram, Reels, "
     "Shorts, Spotify, WhatsApp, Discord, Notepad, VS Code, CodeBlocks, minimize, maximize, close, "
     "open, click, press, tap, scroll, unmute, mute, pause, play, next reel, volume up, volume down."
 )
@@ -34,7 +34,7 @@ def trim_silence(
     audio: Any,
     sample_rate: int = 16000,
     threshold: float = 0.008,
-    pad_seconds: float = 0.12,
+    pad_seconds: float = 0.06,
 ) -> Any:
     """Trim leading and trailing dead silence while preserving short edge padding."""
     numpy = importlib.import_module("numpy")
@@ -48,6 +48,28 @@ def trim_silence(
     start = max(0, int(idx[0]) - pad)
     end = min(flat.size, int(idx[-1]) + 1 + pad)
     return flat[start:end]
+
+
+def is_likely_non_speech(audio: Any, sample_rate: int = 16000) -> bool:
+    """Reject short bursts, silence, or impulsive cough/tap spikes before running STT."""
+    numpy = importlib.import_module("numpy")
+    arr = numpy.asarray(audio, dtype=numpy.float32).reshape(-1)
+    if sample_rate <= 0 or arr.size < int(sample_rate * 0.14):
+        return True
+    abs_arr = numpy.abs(arr)
+    peak = float(numpy.max(abs_arr))
+    if peak < 1e-4:
+        return True
+    rms = float(numpy.sqrt(numpy.mean(arr * arr)))
+    crest = peak / (rms + 1e-7)
+    active_frac = float(numpy.mean(abs_arr >= max(0.012, rms * 0.6)))
+    voiced_s = float(numpy.count_nonzero(abs_arr >= 0.010)) / float(sample_rate)
+    if voiced_s < 0.12:
+        return True
+    # Only reject high-crest impulsive spikes on brief bursts (<0.22s voiced), never real speech with plosives.
+    if voiced_s < 0.22 and crest > 9.5 and active_frac < 0.16:
+        return True
+    return False
 
 
 class OptionalVoiceSTT:
@@ -161,26 +183,38 @@ class OptionalVoiceSTT:
         callback: Any,
     ) -> tuple[Any, int]:
         rec_rate = self._query_device_rate(sounddevice, device_index)
+        blocksize = max(256, int(rec_rate * 0.03))
         try:
             stream = sounddevice.InputStream(
                 device=device_index,
                 samplerate=rec_rate,
                 channels=1,
                 dtype="float32",
+                blocksize=blocksize,
                 callback=callback,
             )
             return stream, rec_rate
         except Exception:
-            if rec_rate == self._sample_rate:
-                raise
-            stream = sounddevice.InputStream(
-                device=device_index,
-                samplerate=self._sample_rate,
-                channels=1,
-                dtype="float32",
-                callback=callback,
-            )
-            return stream, self._sample_rate
+            try:
+                stream = sounddevice.InputStream(
+                    device=device_index,
+                    samplerate=rec_rate,
+                    channels=1,
+                    dtype="float32",
+                    callback=callback,
+                )
+                return stream, rec_rate
+            except Exception:
+                if rec_rate == self._sample_rate:
+                    raise
+                stream = sounddevice.InputStream(
+                    device=device_index,
+                    samplerate=self._sample_rate,
+                    channels=1,
+                    dtype="float32",
+                    callback=callback,
+                )
+                return stream, self._sample_rate
 
     def start_monitor(self) -> None:
         """Open a lightweight input stream solely to compute live gain-adjusted RMS."""
@@ -242,6 +276,9 @@ class OptionalVoiceSTT:
             so = ort.SessionOptions()
             so.intra_op_num_threads = 4
             so.inter_op_num_threads = 1
+            opt_level = getattr(getattr(ort, "GraphOptimizationLevel", None), "ORT_ENABLE_ALL", None)
+            if opt_level is not None:
+                so.graph_optimization_level = opt_level
             model_name = self._model_size.split(":", 1)[1].strip()
             self._model = onnx_asr.load_model(
                 model_name,
@@ -303,6 +340,7 @@ class OptionalVoiceSTT:
         on_utterance: Callable[[Any, int], None],
         silence_seconds: float = 0.90,
         speech_threshold: float = 0.012,
+        short_silence_seconds: float | None = None,
     ) -> None:
         """Continuously monitor mic with pre-roll + silence auto-stop for hands-free commands."""
         self._require_available()
@@ -317,6 +355,7 @@ class OptionalVoiceSTT:
         state: dict[str, Any] = {
             "speaking": False,
             "speech_frames": 0,
+            "voiced_frames": 0,
             "silence_frames": 0,
             "chunks": [],
             "preroll": deque(maxlen=15),
@@ -334,6 +373,7 @@ class OptionalVoiceSTT:
             if paused:
                 state["speaking"] = False
                 state["speech_frames"] = 0
+                state["voiced_frames"] = 0
                 state["silence_frames"] = 0
                 state["chunks"].clear()
                 state["preroll"].clear()
@@ -347,6 +387,13 @@ class OptionalVoiceSTT:
             rate = max(1, rec_rate_box[0])
             min_speech_frames = int(rate * 0.22)
             max_silence_frames = int(rate * silence_seconds)
+            eff_short = (
+                short_silence_seconds
+                if short_silence_seconds is not None
+                else (min(silence_seconds, 0.24) if silence_seconds <= 0.45 else silence_seconds)
+            )
+            short_utt_frames = int(rate * 1.35)
+            short_silence_frames = int(rate * eff_short)
             max_utt_frames = int(rate * 14.0)
             preroll_max = max(3, int(round((rate * 0.30) / max(1, frames))))
             if state["preroll"].maxlen != preroll_max:
@@ -360,28 +407,39 @@ class OptionalVoiceSTT:
                     state["chunks"] = list(state["preroll"])
                     state["preroll"].clear()
                     state["speech_frames"] = sum(int(c.shape[0]) for c in state["chunks"])
+                    state["voiced_frames"] = frames
                     state["silence_frames"] = 0
                     threading.Thread(target=on_speech_start, daemon=True).start()
                 return
 
             state["chunks"].append(chunk)
             state["speech_frames"] += frames
+            if rms >= speech_threshold * 0.65:
+                state["voiced_frames"] += frames
             if rms < speech_threshold * 0.55:
                 state["silence_frames"] += frames
             else:
                 state["silence_frames"] = 0
 
+            needed_silence = (
+                short_silence_frames if state["speech_frames"] <= short_utt_frames else max_silence_frames
+            )
             done_silence = (
-                state["silence_frames"] >= max_silence_frames
+                state["silence_frames"] >= needed_silence
                 and state["speech_frames"] >= min_speech_frames
             )
             done_max = state["speech_frames"] >= max_utt_frames
             if done_silence or done_max:
                 collected = state["chunks"]
+                voiced = state["voiced_frames"]
                 state["chunks"] = []
                 state["speaking"] = False
                 state["speech_frames"] = 0
+                state["voiced_frames"] = 0
                 state["silence_frames"] = 0
+                if voiced < int(rate * 0.18):
+                    # Drop brief coughs/clicks/sniffs without pausing mic or invoking STT.
+                    return
                 with self._lock:
                     self._auto_paused = True
                     self._level = 0.0
@@ -450,6 +508,8 @@ class OptionalVoiceSTT:
         arr = resample_audio(arr, rec_rate, self._sample_rate)
         arr = trim_silence(arr, self._sample_rate)
         if arr.size < int(self._sample_rate * 0.1) or float(numpy.max(numpy.abs(arr))) < 1e-4:
+            return ""
+        if is_likely_non_speech(arr, self._sample_rate):
             return ""
 
         with self._model_lock:

@@ -43,6 +43,39 @@ _RISKY_LABEL_RE = re.compile(
 
 _CLICK_ACTION_TYPES = frozenset({"click", "double_click", "right_click", "drag"})
 
+_NON_DESTRUCTIVE_GOAL_RE = re.compile(
+    r"\b(?:scroll|move|hover|read|look|find|unmute|mute|pause|play|volume|louder|quieter|"
+    r"open|launch|start|switch|focus|show|maximize|minimize|type|write|copy|paste|save|"
+    r"search|navigate|zoom|refresh|reload|snap)\b",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_INTENT_RE = re.compile(
+    r"\b(?:close|quit|exit|delete|remove|kill|shut\s*down|clear)\b",
+    re.IGNORECASE,
+)
+_ACCIDENTAL_HOTKEYS: tuple[frozenset[str], ...] = (
+    frozenset({"ctrl", "w"}),
+    frozenset({"alt", "f4"}),
+    frozenset({"shift", "delete"}),
+    frozenset({"delete"}),
+)
+
+
+def check_goal_action_mismatch(goal: str, actions: list[Action]) -> str | None:
+    """Block accidental destructive actions when the goal is strictly non-destructive."""
+    clean = (goal or "").strip()
+    if not clean or not _NON_DESTRUCTIVE_GOAL_RE.search(clean) or _DESTRUCTIVE_INTENT_RE.search(clean):
+        return None
+    for action in actions:
+        if action.type == "close_window":
+            return f"close_window does not match goal '{clean}'"
+        if action.type == "hotkey":
+            combo = _normalize_hotkey(action.keys)
+            for bad in _ACCIDENTAL_HOTKEYS:
+                if bad.issubset(combo):
+                    return f"hotkey {'+'.join(sorted(combo))} does not match goal '{clean}'"
+    return None
+
 
 def _normalize_hotkey(keys: list[str] | None) -> frozenset[str]:
     if not keys:

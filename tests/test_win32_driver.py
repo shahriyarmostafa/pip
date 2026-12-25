@@ -374,3 +374,64 @@ def test_win32_ocr_parse_json_scales_coordinates_to_physical_screen():
     assert len(words) == 1
     assert words[0].text == "Reels"
     assert words[0].rect == Rect(left=160, top=82, right=220, bottom=107)
+
+
+def test_live_screen_cache_hit_invalidation_and_privacy_shield():
+    from unittest.mock import MagicMock, patch
+
+    from open_skydive.driver.live_screen import LiveScreenCache
+    from open_skydive.driver.win32_ocr import OcrWord
+    from open_skydive.driver.windows import WindowsDriver
+    from open_skydive.models import Action, UIElement, WindowInfo
+
+    edge = WindowInfo(101, "Instagram - Microsoft Edge", "msedge.exe", Rect(0, 0, 1200, 800))
+    el = UIElement(1, "Button", "Reels", Rect(40, 200, 120, 240))
+    ocr_words = [OcrWord("Reels", Rect(40, 200, 120, 240), line=0)]
+    shield = MagicMock()
+    shield.is_window_blocked.return_value = None
+
+    cache = LiveScreenCache(shield=shield)
+    with (
+        patch("open_skydive.driver.live_screen.sys.platform", "win32"),
+        patch("open_skydive.driver.live_screen.win32_uia.get_top_desktop_window_info", return_value=edge),
+        patch("open_skydive.driver.live_screen.win32_uia.extract_interactive_elements", return_value=[el]) as mock_uia,
+        patch("open_skydive.driver.live_screen.win32_ocr.ocr_window", return_value=ocr_words) as mock_ocr,
+    ):
+        snap = cache.capture_once()
+        assert snap is not None
+        assert len(snap.elements) == 1
+        assert snap.ocr_words == ocr_words
+        assert mock_uia.call_count == 1
+        assert mock_ocr.call_count == 1
+
+    # Fresh cache hit works; title change misses cleanly.
+    assert cache.get_fresh(101, "Instagram - Microsoft Edge", edge.rect) is not None
+    assert cache.get_fresh(101, "Other tab - Microsoft Edge", edge.rect) is None
+
+    # WindowsDriver.observe() reuses cache without calling UIA again.
+    on_click = MagicMock()
+    on_hover = MagicMock()
+    drv = WindowsDriver(on_before_pointer=on_click, on_before_hover=on_hover, init_dpi=False, live_cache=cache)
+    with (
+        patch("open_skydive.driver.windows.win32_uia.get_active_window_info", return_value=edge),
+        patch("open_skydive.driver.windows.win32_uia.extract_interactive_elements") as mock_drv_uia,
+    ):
+        obs = drv.observe(include_screenshot=False)
+        assert len(obs.elements) == 1 and obs.elements[0].name == "Reels"
+        mock_drv_uia.assert_not_called()
+
+    # Hover invokes on_before_hover (not click ripple) and invalidates cache.
+    with patch("open_skydive.driver.windows.win32_input.mouse_move"):
+        drv.execute(Action(type="hover", x=300, y=300), [])
+    on_hover.assert_called_once_with(300, 300)
+    on_click.assert_not_called()
+    assert cache.get_fresh(101, "Instagram - Microsoft Edge", edge.rect) is None
+
+    # PrivacyShield blocked window refuses caching and returns None.
+    shield.is_window_blocked.return_value = "Blocked process: keepass.exe"
+    with (
+        patch("open_skydive.driver.live_screen.win32_uia.get_top_desktop_window_info", return_value=edge),
+        patch("open_skydive.driver.live_screen.win32_uia.extract_interactive_elements") as mock_uia2,
+    ):
+        assert cache.capture_once() is None
+        mock_uia2.assert_not_called()

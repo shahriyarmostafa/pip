@@ -1,7 +1,7 @@
 // Connects the state machine, the model backend, audio and timers.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { initial, reduce, type AgentEvent, type AmbientBehavior, type Emotion, type Reaction } from './machine';
-import { ollama, simulated, skydive, type ChatTurn, type ConfirmPrompt } from './backend';
+import { ollama, simulated, skydive, type ChatTurn, type ConfirmPrompt, type PipProfile, type RouteMode, type RouteStatus, type RoutingPref } from './backend';
 import { audio } from './audio';
 import { TIMING } from './personality';
 import { defaults, useStored, type Settings } from './store';
@@ -39,6 +39,12 @@ export function useCompanion() {
   const [chatId, setChatId] = useState(() => chats[0]?.id ?? 1);
   const chat = chats.find(c => c.id === chatId) ?? chats[0] ?? { id: chatId, messages: [] };
   const [model, setModel] = useState<string | null>(null);
+  const [routeMode, setRouteMode] = useState<RouteMode>('antigravity');
+  const [routingPref, setRoutingPrefState] = useState<RoutingPref>('auto');
+  const [pipProfile, setPipProfileState] = useState<PipProfile>('live');
+  const [liveScreenActive, setLiveScreenActive] = useState(true);
+  const [routeNote, setRouteNote] = useState('');
+  const [isOnline, setIsOnline] = useState(true);
   const [voiceMode, setVoiceMode] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<ConfirmPrompt | null>(null);
   const [caption, setCaption] = useState<CaptionState>({ text: '', heard: '', streaming: false, visible: false });
@@ -55,16 +61,28 @@ export function useCompanion() {
   const voicePoll = useRef(0);
   const voiceSession = useRef(0);
   const sidecarRecording = useRef(false);
-  const live = useRef({ state, voiceMode, settings });
-  live.current = { state, voiceMode, settings };
+  const live = useRef({ state, voiceMode, settings, routeMode, routingPref });
+  live.current = { state, voiceMode, settings, routeMode, routingPref };
 
-  const showCaption = useCallback((next: { text: string; heard?: string; streaming?: boolean; autoHideMs?: number }) => {
+  const badgeMeta = (mode: RouteMode, pref: RoutingPref = live.current.routingPref): { badge: string; badgeTone: string } => {
+    if (mode === 'direct') return { badge: 'Direct', badgeTone: 'direct' };
+    if (mode === 'local') return { badge: pref === 'smart' ? 'Smart · Qwen' : 'Local Qwen', badgeTone: 'local' };
+    if (mode === 'offline') return { badge: 'Offline · Qwen', badgeTone: 'offline' };
+    if (pref === 'smart') return { badge: 'Smart · Helium', badgeTone: 'agy' };
+    if (pref === 'online') return { badge: 'Online · Helium', badgeTone: 'agy' };
+    return { badge: 'Helium', badgeTone: 'agy' };
+  };
+
+  const showCaption = useCallback((next: { text: string; heard?: string; streaming?: boolean; autoHideMs?: number; badge?: string; badgeTone?: string }) => {
     clearTimeout(captionHideTimer.current);
+    const meta = badgeMeta(live.current.routeMode, live.current.routingPref);
     setCaption(prev => ({
       text: next.text,
       heard: next.heard ?? prev.heard,
       streaming: !!next.streaming,
       visible: true,
+      badge: next.badge ?? meta.badge,
+      badgeTone: next.badgeTone ?? meta.badgeTone,
     }));
     if (next.autoHideMs && next.autoHideMs > 0) {
       captionHideTimer.current = window.setTimeout(() => {
@@ -94,18 +112,72 @@ export function useCompanion() {
 
   const handleConfirmChange = useCallback((prompt: ConfirmPrompt | null) => {
     setPendingConfirm(prompt);
-    // Only open the panel automatically when the user must click Allow / Cancel on a risky action.
+    // Only open the panel automatically when the user must click or say Allow / Cancel on a risky action.
     if (prompt && !live.current.state.open) {
       autoOpenedConfirmRef.current = true;
       dispatch({ type: 'open', open: true });
+    } else if (!prompt && autoOpenedConfirmRef.current) {
+      autoOpenedConfirmRef.current = false;
+      dispatch({ type: 'open', open: false });
     }
   }, []);
 
+  const handleRouteChange = useCallback((info: RouteStatus) => {
+    if (info.routingPref) {
+      setRoutingPrefState(info.routingPref);
+      live.current.routingPref = info.routingPref;
+    }
+    if (info.routeMode) {
+      setRouteMode(info.routeMode);
+      live.current.routeMode = info.routeMode;
+      const meta = badgeMeta(info.routeMode, info.routingPref ?? live.current.routingPref);
+      setCaption(prev => prev.visible ? { ...prev, badge: meta.badge, badgeTone: meta.badgeTone } : prev);
+    }
+    if (info.routeNote !== undefined) setRouteNote(info.routeNote);
+    if (info.pipProfile === 'live' || info.pipProfile === 'lite') {
+      setPipProfileState(info.pipProfile);
+    }
+    if (info.liveScreenActive !== undefined) setLiveScreenActive(info.liveScreenActive);
+    if (info.online !== undefined) setIsOnline(info.online);
+  }, []);
+
+  const setPipProfile = useCallback((profile: PipProfile) => {
+    setPipProfileState(profile);
+    fetch(`${VOICE_URL}/profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile }),
+    })
+      .then(r => r.json())
+      .then((j: { ok?: boolean; pip_profile?: PipProfile; live_screen_active?: boolean }) => {
+        if (!j.ok) return;
+        handleRouteChange({ pipProfile: j.pip_profile, liveScreenActive: j.live_screen_active });
+      })
+      .catch(() => {});
+  }, [handleRouteChange]);
+
+  const setRoutingPref = useCallback((pref: RoutingPref) => {
+    setRoutingPrefState(pref);
+    live.current.routingPref = pref;
+    fetch(`${VOICE_URL}/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: pref }),
+    })
+      .then(r => r.json())
+      .then((j: { ok?: boolean; route_mode?: RouteMode; routing_pref?: RoutingPref; route_note?: string; online?: boolean; model?: string }) => {
+        if (!j.ok) return;
+        handleRouteChange({ routeMode: j.route_mode, routingPref: j.routing_pref, routeNote: j.route_note, online: j.online });
+        if (j.model) setModel(`Skydive · ${j.model}`);
+      })
+      .catch(() => {});
+  }, [handleRouteChange]);
+
   const backend = useMemo(() => {
-    if (settings.backend === 'skydive') return skydive(VOICE_URL, settings.url, settings.model, handleConfirmChange);
+    if (settings.backend === 'skydive') return skydive(VOICE_URL, settings.url, settings.model, handleConfirmChange, handleRouteChange);
     if (settings.backend === 'ollama') return ollama(settings.url, settings.model);
     return simulated;
-  }, [settings.backend, settings.url, settings.model, handleConfirmChange]);
+  }, [settings.backend, settings.url, settings.model, handleConfirmChange, handleRouteChange]);
 
   const allowConfirm = useCallback(() => {
     setPendingConfirm(null);
@@ -549,7 +621,7 @@ export function useCompanion() {
   }, [state.asleep, react]);
 
   return {
-    state, dispatch, settings, setSettings, chats, chat, model, voiceMode, pendingConfirm, caption, hideCaption, allowConfirm, cancelConfirm,
+    state, dispatch, settings, setSettings, chats, chat, model, routeMode, routingPref, pipProfile, liveScreenActive, routeNote, isOnline, setRoutingPref, setPipProfile, voiceMode, pendingConfirm, caption, hideCaption, allowConfirm, cancelConfirm,
     reaction, react, setEmotion, triggerAmbient,
     emit, interrupt, endVoice, bargeIn, notify, send, regenerate, stop, takeOver, listen, toggleMic, toggleVoice, toggleHandsFree, open, close, newChat, selectChat,
   };

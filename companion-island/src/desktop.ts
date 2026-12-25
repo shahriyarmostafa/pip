@@ -13,6 +13,8 @@ export interface CaptionPush {
   heard: string;
   streaming: boolean;
   visible: boolean;
+  badge?: string;
+  badgeTone?: string;
 }
 
 export function pushNativeCaption(payload: CaptionPush) {
@@ -23,6 +25,8 @@ export function pushNativeCaption(payload: CaptionPush) {
       heard: payload.heard,
       streaming: payload.streaming,
       visible: payload.visible,
+      badge: payload.badge ?? '',
+      badgeTone: payload.badgeTone ?? '',
     }))
     .catch(() => {});
 }

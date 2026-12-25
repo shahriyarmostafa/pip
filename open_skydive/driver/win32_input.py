@@ -409,6 +409,23 @@ def send_hotkey(keys: list[str]) -> None:
     _send_inputs(events)
 
 
+def get_cursor_pos() -> tuple[int, int] | None:
+    """Return current physical cursor position (x, y), or None on error."""
+    try:
+        user32 = _user32()
+        pt = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+        return (int(pt.x), int(pt.y))
+    except Exception:
+        return None
+
+
+def virtual_desktop_bounds() -> tuple[int, int, int, int]:
+    """Return virtual desktop (x, y, width, height) in physical pixels."""
+    return _virtual_desktop_bounds()
+
+
 def is_corner_failsafe(margin: int = 2) -> bool:
     """Return True when the cursor is within the primary monitor top-left corner."""
     user32 = _user32()

@@ -609,6 +609,8 @@ def test_trim_silence_and_onnx_stt_backend(monkeypatch):
     trimmed = trim_silence(full, sample_rate=sr, threshold=0.01, pad_seconds=0.1)
     assert trimmed.shape[0] < full.shape[0]
     assert trimmed.shape[0] == int(sr * 0.7)
+    trimmed_default = trim_silence(full, sample_rate=sr, threshold=0.01)
+    assert trimmed_default.shape[0] == int(sr * 0.62)  # 0.5s speech + 2 * 0.06s pad
 
     # All silence returns unchanged array
     silent = np.zeros(8000, dtype=np.float32)
@@ -639,3 +641,121 @@ def test_trim_silence_and_onnx_stt_backend(monkeypatch):
     assert calls["quant"] == "int8"
     assert calls["sr"] == sr
     assert calls["len"] < full.shape[0]
+
+
+def test_agent_rejects_premature_done_on_passive_or_incomplete_goals(tmp_path):
+    # Case 1: passive hover + wait must NOT finish early; click with visible change finishes.
+    events1 = []
+    drv1 = FakeDriver(hashes=["h1", "h1", "h2", "h3"])
+    router1 = FakeRouter(
+        [
+            '{"actions":[{"type":"hover","target_id":1},{"type":"wait","seconds":0.0}],"done":true}',
+            '{"actions":[{"type":"click","target_id":1}],"done":true}',
+        ]
+    )
+    agent1 = _make_agent(tmp_path / "p1", drv1, router1, events1)
+    agent1.run_goal_sync("click submit")
+    assert drv1.executed == ["hover", "wait", "click"]
+    assert len(router1.calls) == 2
+
+    # Case 2: "open notepad and type hello" must NOT finish after only open_app.
+    events2 = []
+    drv2 = FakeDriver(hashes=["h1", "h2", "h3"])
+    router2 = FakeRouter(
+        [
+            '{"actions":[{"type":"open_app","app":"notepad"}],"done":true}',
+            '{"actions":[{"type":"type","target_id":1,"text":"hello"}],"done":true}',
+        ]
+    )
+    agent2 = _make_agent(tmp_path / "p2", drv2, router2, events2)
+    agent2.run_goal_sync("open notepad and type hello")
+    assert drv2.executed == ["open_app", "type"]
+    assert len(router2.calls) == 2
+
+
+def test_agent_retries_zero_effect_click_and_incomplete_search(tmp_path):
+    # Click producing identical hash twice triggers auto-retry until hash changes.
+    events1 = []
+    drv1 = FakeDriver(hashes=["same", "same", "same", "changed"])
+    router1 = FakeRouter(
+        [
+            '{"actions":[{"type":"click","target_id":1}],"done":true}',
+            '{"actions":[{"type":"click","target_id":2}],"done":true}',
+        ]
+    )
+    agent1 = _make_agent(tmp_path / "z1", drv1, router1, events1)
+    agent1.run_goal_sync("click play")
+    assert drv1.executed == ["click", "click"]
+    assert len(router1.calls) == 2
+    assert any("no visible effect" in e.get("message", "").lower() for e in events1 if e["type"] == "step")
+
+    # Search goal ending on type (no Enter/click) prompts submit retry.
+    events2 = []
+    drv2 = FakeDriver(hashes=["h1", "h2", "h3"])
+    router2 = FakeRouter(
+        [
+            '{"actions":[{"type":"type","target_id":1,"text":"cats"}],"done":true}',
+            '{"actions":[{"type":"hotkey","keys":["enter"]}],"done":true}',
+        ]
+    )
+    agent2 = _make_agent(tmp_path / "z2", drv2, router2, events2)
+    agent2.run_goal_sync("search cats")
+    assert drv2.executed == ["type", "hotkey"]
+    assert len(router2.calls) == 2
+
+    # Open-only batch on multi-part goal prompts completion.
+    events3 = []
+    drv3 = FakeDriver(hashes=["h1", "h2", "h3"])
+    router3 = FakeRouter(
+        [
+            '{"actions":[{"type":"open_app","app":"edge"}],"done":true}',
+            '{"actions":[{"type":"click","target_id":3}],"done":true}',
+        ]
+    )
+    agent3 = _make_agent(tmp_path / "z3", drv3, router3, events3)
+    agent3.run_goal_sync("open edge and click profile")
+    assert drv3.executed == ["open_app", "click"]
+    assert len(router3.calls) == 2
+
+
+def test_cough_rejection_and_long_chain_stagnation_guard(tmp_path):
+    import numpy as np
+    from open_skydive.voice.stt import is_likely_non_speech
+
+    sr = 16000
+    # Simulated sharp impulsive cough/click spike amidst silence -> rejected!
+    cough = np.zeros(int(sr * 0.8), dtype=np.float32)
+    cough[2000:2120] = 0.9
+    assert is_likely_non_speech(cough, sr) is True
+
+    # Sustained voiced waveform -> accepted!
+    t = np.linspace(0.0, 0.6, int(sr * 0.6), dtype=np.float32)
+    speech = (0.15 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    assert is_likely_non_speech(speech, sr) is False
+
+    # Stagnation guard stops after repeated identical no-change calls even at max_calls=100.
+    cfg = load_config(tmp_path)
+    cfg.max_calls_per_task = 100
+    events_s = []
+    drv_s = FakeDriver(hashes=["stuck", "stuck", "stuck", "stuck", "stuck"])
+    router_s = FakeRouter(
+        ['{"actions":[{"type":"scroll","direction":"down","amount":3}],"done":false}'] * 20
+    )
+    agent_s = _make_agent(tmp_path / "stag", drv_s, router_s, events_s, cfg=cfg)
+    agent_s.run_goal_sync("keep going")
+    assert len(router_s.calls) <= 6
+    assert any(e["type"] == "error" and "no-progress" in e["message"].lower() for e in events_s)
+
+    # Productive 12-step chain runs all 12 steps cleanly under max_calls_per_task=100.
+    events_12 = []
+    drv_12 = FakeDriver(hashes=[f"h{i}" for i in range(40)])
+    replies_12 = [
+        f'{{"actions":[{{"type":"click","target_id":{(i % 9) + 1}}}],"done":false}}'
+        for i in range(11)
+    ] + ['{"actions":[{"type":"click","target_id":1}],"done":true}']
+    router_12 = FakeRouter(replies_12)
+    agent_12 = _make_agent(tmp_path / "chain12", drv_12, router_12, events_12, cfg=cfg)
+    agent_12.run_goal_sync("do twelve steps")
+    assert len(router_12.calls) == 12
+    assert len(drv_12.executed) == 12
+    assert any(e["type"] == "done" for e in events_12)
