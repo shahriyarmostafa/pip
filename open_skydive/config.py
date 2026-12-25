@@ -65,6 +65,8 @@ class AppConfig:
     antigravity_model: str = "gemini-helium-low"
     routing_mode: str = "auto"
     pip_profile: str = "live"
+    stream_line_commands: bool = False
+    guide_mode: bool = False
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "gemma4:e2b"
     active_avatar: str = "sakura"

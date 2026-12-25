@@ -622,7 +622,54 @@ _SET_PIP_LIVE_RE = re.compile(
     r"^(?:switch\s+to\s+|use\s+|enable\s+|turn\s+on\s+)?(?:pip\s+live|full\s+pip|normal\s+pip|live\s+screen(?:\s+mode)?|live\s+mode)$",
     re.IGNORECASE,
 )
+_SET_GUIDE_ON_RE = re.compile(
+    r"^(?:guide\s+mode\s+on|(?:enable|turn\s+on|start)\s+guide\s+mode|switch\s+to\s+guide\s+mode)$",
+    re.IGNORECASE,
+)
+_SET_GUIDE_OFF_RE = re.compile(
+    r"^(?:guide\s+mode\s+off|(?:disable|turn\s+off|stop|exit)\s+guide\s+mode)$",
+    re.IGNORECASE,
+)
 _VALID_PIP_PROFILES = frozenset({"live", "lite"})
+
+
+class WebSocketHub:
+    """Thread-safe hub broadcasting JSON messages to connected local RFC 6455 clients."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: list[socket.socket] = []
+
+    def add(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._clients.append(sock)
+
+    def remove(self, sock: socket.socket) -> None:
+        with self._lock:
+            try:
+                self._clients.remove(sock)
+            except ValueError:
+                pass
+
+    def broadcast(self, payload: dict[str, Any]) -> None:
+        from open_skydive.ws_proto import encode_text_frame
+
+        frame = encode_text_frame(json.dumps(payload))
+        with self._lock:
+            clients = list(self._clients)
+        dead: list[socket.socket] = []
+        for sock in clients:
+            try:
+                sock.sendall(frame)
+            except OSError:
+                dead.append(sock)
+        if dead:
+            with self._lock:
+                for sock in dead:
+                    try:
+                        self._clients.remove(sock)
+                    except ValueError:
+                        pass
 _FIND_ON_PAGE_RE = re.compile(
     r"^find(?:\s+on\s+page)?\s+(.+)$",
     re.IGNORECASE,
@@ -1723,6 +1770,8 @@ class AgentBridgeRuntime:
         self._route_mode = "antigravity"
         self._routing_pref = "auto"
         self._pip_profile = "live"
+        self._guide_mode = False
+        self._ws_hub: WebSocketHub | None = None
         self._route_note = ""
         self._prefetched_goal = ""
         self._prefetched_rid = 0
@@ -1821,6 +1870,24 @@ class AgentBridgeRuntime:
             "live_screen_active": self._live_screen_active(),
         }
 
+    def set_ws_hub(self, hub: WebSocketHub) -> None:
+        self._ws_hub = hub
+
+    def set_guide_mode(self, enabled: bool) -> dict[str, Any]:
+        """Toggle non-destructive Guide mode (point/highlight without clicking or typing)."""
+        flag = bool(enabled)
+        app = self._ensure_app()
+        cfg = getattr(app, "config", None)
+        if cfg is not None:
+            cfg.guide_mode = flag
+        self._persist_config_key(app, "guide_mode", flag)
+        with self._cond:
+            self._guide_mode = flag
+            self._bump_locked()
+        if self._ws_hub is not None:
+            self._ws_hub.broadcast({"type": "guide_mode", "enabled": flag})
+        return {"ok": True, "guide_mode": flag}
+
     def _sync_initial_route(self, app: Any) -> None:
         cfg = getattr(app, "config", None)
         pref = str(getattr(cfg, "routing_mode", "auto") or "auto").strip().lower()
@@ -1840,6 +1907,7 @@ class AgentBridgeRuntime:
         with self._cond:
             self._routing_pref = pref
             self._pip_profile = pip_prof
+            self._guide_mode = bool(getattr(cfg, "guide_mode", False))
             if pref == "offline":
                 self._route_mode = "offline"
                 self._route_note = "Offline · Local Qwen"
@@ -2077,6 +2145,7 @@ class AgentBridgeRuntime:
             "routing_pref": self._routing_pref,
             "route_note": self._route_note,
             "pip_profile": self._pip_profile,
+            "guide_mode": self._guide_mode,
             "live_screen_active": self._live_screen_active(),
             "online": self._is_online(),
             "agy_available": self._agy_available(),
@@ -2180,6 +2249,7 @@ class AgentBridgeRuntime:
                 "routing_pref": self._routing_pref,
                 "route_note": self._route_note,
                 "pip_profile": self._pip_profile,
+                "guide_mode": self._guide_mode,
                 "live_screen_active": self._live_screen_active(),
                 "online": online,
                 "agy_available": self._agy_available(),
@@ -2255,6 +2325,16 @@ class AgentBridgeRuntime:
             if etype == "state":
                 self._state = str(evt.get("state") or "idle")
                 changed = True
+            elif etype == "guide":
+                msg = str(evt.get("message") or "").strip()
+                if msg:
+                    self._steps.append(msg)
+                    if len(self._steps) > 40:
+                        self._steps = self._steps[-40:]
+                    self._reply = msg
+                    changed = True
+                if self._ws_hub is not None:
+                    self._ws_hub.broadcast({"type": "guide", "data": dict(evt)})
             elif etype == "step":
                 raw_action = str(evt.get("action") or "").strip()
                 msg = str(evt.get("speak") or evt.get("message") or _ACTION_LABELS.get(raw_action, raw_action)).strip()
@@ -2483,6 +2563,38 @@ class AgentBridgeRuntime:
                 "pip_profile": res_prof.get("pip_profile", "lite"),
                 "live_screen_active": res_prof.get("live_screen_active", False),
             }
+        if _SET_GUIDE_ON_RE.match(stripped):
+            self.set_guide_mode(True)
+            msg = "Guide mode on — I'll point and explain without clicking or typing."
+            with self._cond:
+                self._run_id += 1
+                rid = self._run_id
+                self._active_goal = ""
+                self._running = False
+                self._state = "done"
+                self._steps = [msg]
+                self._reply = msg
+                self._confirm = None
+                self._done = True
+                self._error = ""
+                self._bump_locked()
+            return {"ok": True, "run_id": rid, "instant_reply": msg, "guide_mode": True}
+        if _SET_GUIDE_OFF_RE.match(stripped):
+            self.set_guide_mode(False)
+            msg = "Guide mode off — I'm back to executing actions directly."
+            with self._cond:
+                self._run_id += 1
+                rid = self._run_id
+                self._active_goal = ""
+                self._running = False
+                self._state = "done"
+                self._steps = [msg]
+                self._reply = msg
+                self._confirm = None
+                self._done = True
+                self._error = ""
+                self._bump_locked()
+            return {"ok": True, "run_id": rid, "instant_reply": msg, "guide_mode": False}
         if _SET_PIP_LIVE_RE.match(stripped):
             res_prof = self.set_pip_profile("live")
             msg = "Switched to Pip (Live Screen) — real-time event-driven screen tracking active."
@@ -3474,6 +3586,7 @@ class VoiceRuntime:
         on_speech_hook: Callable[[], None] | None = None,
         on_transcript_hook: Callable[[str], None] | None = None,
         on_confirm_voice: Callable[[str], str | None] | None = None,
+        on_timing_hook: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.stt = stt
         self.tts = tts if tts is not None else _SpeechRunner()
@@ -3483,6 +3596,7 @@ class VoiceRuntime:
         self._on_speech_hook = on_speech_hook
         self._on_transcript_hook = on_transcript_hook
         self._on_confirm_voice = on_confirm_voice
+        self._on_timing_hook = on_timing_hook
 
         self._lock = threading.Lock()
         self._recording = False
@@ -3689,10 +3803,28 @@ class VoiceRuntime:
                 self._auto_transcribing = True
             text = ""
             err = ""
+            early_hit = False
+            t_stt0 = time.perf_counter()
             try:
-                text = _normalize_transcript(self.stt.transcribe_audio(audio, rec_rate))
+                early_txt = None
+                if hasattr(self.stt, "consume_early_transcript"):
+                    try:
+                        early_txt = self.stt.consume_early_transcript(max_wait_s=0.18)
+                    except Exception:
+                        early_txt = None
+                if isinstance(early_txt, str):
+                    early_hit = True
+                    text = _normalize_transcript(early_txt)
+                else:
+                    text = _normalize_transcript(self.stt.transcribe_audio(audio, rec_rate))
             except Exception as exc:
                 err = str(exc) or "Transcription failed."
+            stt_ms = round((time.perf_counter() - t_stt0) * 1000.0, 1)
+            if self._on_timing_hook is not None:
+                try:
+                    self._on_timing_hook({"kind": "stt", "stt_ms": stt_ms, "early_hit": early_hit})
+                except Exception:
+                    pass
             with self._lock:
                 self._auto_transcribing = False
                 if not self._auto_enabled:
@@ -3838,6 +3970,9 @@ def make_handler(
     agent_bridge: AgentBridgeRuntime | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     bridge = agent_bridge if agent_bridge is not None else AgentBridgeRuntime()
+    ws_hub = WebSocketHub()
+    if hasattr(bridge, "set_ws_hub"):
+        bridge.set_ws_hub(ws_hub)
 
     class VoiceHandler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -3890,6 +4025,7 @@ def make_handler(
                         "routing_pref": rinfo["routing_pref"],
                         "route_note": rinfo["route_note"],
                         "pip_profile": rinfo["pip_profile"],
+                        "guide_mode": bool(rinfo.get("guide_mode", False)),
                         "live_screen_active": rinfo["live_screen_active"],
                         "online": rinfo["online"],
                         "agy_available": rinfo["agy_available"],
@@ -3897,6 +4033,83 @@ def make_handler(
                         "learned_skills_bytes": mstats["bytes"],
                     },
                 )
+            elif self.path.startswith("/ws"):
+                ws_key = self.headers.get("Sec-WebSocket-Key")
+                upgrade = (self.headers.get("Upgrade") or "").lower()
+                if upgrade != "websocket" or not ws_key:
+                    self._send_json(400, {"ok": False, "error": "WebSocket upgrade required"})
+                    return
+                from open_skydive.ws_proto import (
+                    OPCODE_CLOSE,
+                    OPCODE_PING,
+                    compute_accept_key,
+                    encode_pong_frame,
+                    encode_text_frame,
+                    read_frame,
+                )
+
+                accept = compute_accept_key(ws_key)
+                sock = self.connection
+                try:
+                    sock.sendall(
+                        (
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {accept}\r\n"
+                            "\r\n"
+                        ).encode("ascii")
+                    )
+                    sock.settimeout(0.035)
+                except OSError:
+                    return
+                ws_hub.add(sock)
+                last_mic_sig: tuple[Any, ...] | None = None
+                try:
+                    initial_mic = runtime.auto_status()
+                    sock.sendall(encode_text_frame(json.dumps({"type": "mic_auto", "data": initial_mic})))
+                    sock.sendall(encode_text_frame(json.dumps({"type": "route", "data": bridge.route_info})))
+                    last_mic_sig = (
+                        initial_mic.get("enabled"),
+                        initial_mic.get("paused"),
+                        initial_mic.get("hearing"),
+                        initial_mic.get("transcribing"),
+                        initial_mic.get("seq"),
+                        initial_mic.get("text"),
+                        initial_mic.get("error"),
+                        round(float(initial_mic.get("level") or 0.0), 3),
+                    )
+                    while True:
+                        try:
+                            frame = read_frame(sock)
+                            if frame is None:
+                                break
+                            opcode, payload = frame
+                            if opcode == OPCODE_CLOSE:
+                                break
+                            if opcode == OPCODE_PING:
+                                sock.sendall(encode_pong_frame(payload))
+                        except socket.timeout:
+                            pass
+                        st = runtime.auto_status()
+                        sig = (
+                            st.get("enabled"),
+                            st.get("paused"),
+                            st.get("hearing"),
+                            st.get("transcribing"),
+                            st.get("seq"),
+                            st.get("text"),
+                            st.get("error"),
+                            round(float(st.get("level") or 0.0), 3),
+                        )
+                        if sig != last_mic_sig:
+                            last_mic_sig = sig
+                            sock.sendall(encode_text_frame(json.dumps({"type": "mic_auto", "data": st})))
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    ws_hub.remove(sock)
+                return
             elif self.path.startswith("/mic/auto/status"):
                 self._send_json(200, runtime.auto_status())
             elif self.path.startswith("/mic/status"):
@@ -3982,10 +4195,18 @@ def make_handler(
                     prof_res = bridge.set_pip_profile(str(body.get("profile") or ""))
                     res["pip_profile"] = prof_res.get("pip_profile")
                     res["live_screen_active"] = prof_res.get("live_screen_active")
+                if res.get("ok"):
+                    ws_hub.broadcast({"type": "route", "data": bridge.route_info})
                 self._send_json(200 if res.get("ok") else 400, res)
             elif self.path.startswith("/profile"):
                 body = self._read_json()
                 res = bridge.set_pip_profile(str(body.get("profile") or ""))
+                if res.get("ok"):
+                    ws_hub.broadcast({"type": "route", "data": bridge.route_info})
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif self.path.startswith("/guide"):
+                body = self._read_json()
+                res = bridge.set_guide_mode(bool(body.get("enabled", False)))
                 self._send_json(200 if res.get("ok") else 400, res)
             elif self.path.startswith("/shutdown"):
                 srv = self.server
@@ -4044,6 +4265,7 @@ def main(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
         on_speech_hook=agent_bridge.trigger_live_screen,
         on_transcript_hook=agent_bridge.prefetch_voice_goal,
         on_confirm_voice=agent_bridge.handle_voice_confirm,
+        on_timing_hook=agent_bridge._record_timing,
     )
     agent_bridge._on_confirm_hook = runtime.resume_auto
     server = create_server(runtime, host=host, port=port, agent_bridge=agent_bridge)

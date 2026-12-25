@@ -82,6 +82,35 @@ def _draw_som_boxes(
     return drawn
 
 
+def mask_password_regions(
+    img: Image.Image,
+    elements: list[UIElement],
+    window_rect: Rect,
+) -> Image.Image:
+    """Paint solid dark masks over password-field bounding boxes before vision encoding."""
+    pw_els = [el for el in elements if el.is_password]
+    if not pw_els:
+        return img
+    working = img.copy()
+    draw = ImageDraw.Draw(working)
+    width, height = working.size
+    win_w = max(1, window_rect.right - window_rect.left)
+    win_h = max(1, window_rect.bottom - window_rect.top)
+    sx = width / win_w
+    sy = height / win_h
+    for el in pw_els:
+        left = max(0, min(width - 1, round((el.rect.left - window_rect.left) * sx)))
+        top = max(0, min(height - 1, round((el.rect.top - window_rect.top) * sy)))
+        right = max(0, min(width - 1, round((el.rect.right - window_rect.left) * sx)))
+        bottom = max(0, min(height - 1, round((el.rect.bottom - window_rect.top) * sy)))
+        if right <= left or bottom <= top:
+            continue
+        draw.rectangle([left, top, right, bottom], fill=(20, 24, 32))
+        if (right - left) >= 28 and (bottom - top) >= 12:
+            draw.text((left + 4, top + max(0, (bottom - top - 10) // 2)), "••••", fill=(160, 172, 190))
+    return working
+
+
 def downscale_and_encode_som(
     img: Image.Image,
     elements: list[UIElement],
@@ -89,7 +118,7 @@ def downscale_and_encode_som(
     max_width: int = 1280,
     quality: int = 70,
 ) -> tuple[bytes, tuple[int, int]]:
-    """Downscale image to max_width, overlay Set-of-Marks boxes (or 4x4 grid), encode JPEG."""
+    """Downscale image to max_width, mask password fields, overlay Set-of-Marks boxes, encode JPEG."""
     working = img.convert("RGB")
     orig_w, orig_h = working.size
     if orig_w > max_width and orig_w > 0:
@@ -100,6 +129,7 @@ def downscale_and_encode_som(
     else:
         working = working.copy()
 
+    working = mask_password_regions(working, elements, window_rect)
     new_w, new_h = working.size
     win_w = max(1, window_rect.right - window_rect.left)
     win_h = max(1, window_rect.bottom - window_rect.top)

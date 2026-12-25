@@ -710,3 +710,243 @@ def test_http_timings_endpoint(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_parse_line_command_and_multi_line_grammar() -> None:
+    from open_skydive.planner import parse_line_command, parse_line_commands
+
+    assert parse_line_command("click #3") == Action(type="click", target_id=3)
+    assert parse_line_command("double #2") == Action(type="double_click", target_id=2)
+    assert parse_line_command("right #5") == Action(type="right_click", target_id=5)
+    assert parse_line_command("click 120 340") == Action(type="click", x=120, y=340)
+    assert parse_line_command('type #1 "lo-fi beats"') == Action(type="type", target_id=1, text="lo-fi beats")
+    assert parse_line_command("key ctrl+shift+t") == Action(type="hotkey", keys=["ctrl", "shift", "t"])
+    assert parse_line_command("scroll down 6") == Action(type="scroll", direction="down", amount=6)
+    assert parse_line_command('open "https://www.youtube.com"') == Action(type="open_app", app="https://www.youtube.com")
+    assert parse_line_command('minimize "Antigravity"') == Action(type="minimize_window", window_title="Antigravity")
+    assert parse_line_command("wait 0.5") == Action(type="wait", seconds=0.5)
+    assert parse_line_command('ask "Which tab?"') == Action(type="ask_user", question="Which tab?")
+    assert parse_line_command("```") is None
+    assert parse_line_command("# comment") is None
+
+    plan = parse_line_commands('1. type #1 "hello"\n2. key enter\ndone "Sent"', max_actions=5)
+    assert [a.type for a in plan.actions] == ["type", "hotkey", "done"]
+    assert plan.done is True
+
+    from open_skydive.planner import _LINE_SYSTEM_PROMPT
+    from open_skydive.router import is_complex_prompt
+
+    assert "|" not in _LINE_SYSTEM_PROMPT
+    pipe_plan = parse_line_commands('type #3 "lo-fi beats" | key enter | done "OK"')
+    assert [a.type for a in pipe_plan.actions] == ["type", "hotkey", "done"]
+    assert pipe_plan.done is True
+
+    quoted_pipe = parse_line_commands('type #1 "a | b"')
+    assert quoted_pipe.actions == [Action(type="type", target_id=1, text="a | b")]
+
+    assert parse_line_command('type "lo-fi beats" msedge.exe:Release') == Action(type="type", text="lo-fi beats")
+
+    assert is_complex_prompt("what color is the sky") is False
+    assert is_complex_prompt("what is your favorite color") is False
+    assert is_complex_prompt("what color is the button on my screen") is True
+
+
+def test_early_stt_consume_and_invalidation() -> None:
+    from open_skydive.voice.stt import OptionalVoiceSTT
+
+    stt = OptionalVoiceSTT(model_size="tiny.en")
+    with stt._early_lock:
+        stt._early_gen = 5
+        stt._early_result = (5, "open youtube")
+        stt._early_in_flight = False
+        stt._early_done.set()
+    assert stt.consume_early_transcript() == "open youtube"
+    assert stt.consume_early_transcript() is None
+
+    # Invalidation drops stale pre-computed transcript when speaker resumes
+    with stt._early_lock:
+        stt._early_gen = 6
+        stt._early_result = (6, "open")
+        stt._early_done.set()
+    stt._invalidate_early()
+    assert stt.consume_early_transcript() is None
+
+
+def test_agent_streaming_lines_execute_incrementally_and_guard(tmp_path: Path) -> None:
+    cfg = AppConfig(vision_enabled=False, stream_line_commands=True, max_calls_per_task=3)
+    win = WindowInfo(hwnd=92, title="YouTube - Edge", process_name="msedge.exe", rect=Rect(0, 0, 1920, 1080))
+    el = UIElement(id=1, role="edit", name="Search", rect=Rect(500, 12, 1100, 52), state="")
+    obs = Observation(window=win, elements=[el], image_jpeg=None, image_size=None, region_hash="0" * 16, used_vision=False)
+    drv = MagicMock()
+    drv._live_cache = None
+    drv.is_corner_failsafe.return_value = False
+    drv.is_elevated.return_value = False
+    drv.active_window_info.return_value = win
+    drv.observe.return_value = obs
+
+    exec_order: list[str] = []
+    drv.execute.side_effect = lambda act, _els: exec_order.append(f"exec:{act.type}")
+
+    class _StreamRouter:
+        budget = SimpleNamespace(count=0, daily_limit=50)
+
+        def chat_stream_lines(self, _msgs, *, vision=False, override_budget=False, on_line):
+            exec_order.append("emit:1")
+            on_line('type #1 "lo-fi"')
+            exec_order.append("emit:2")
+            on_line("key enter")
+            exec_order.append("emit:3")
+            on_line('done "Searched"')
+            return 'type #1 "lo-fi"\nkey enter\ndone "Searched"', "ollama/qwen2.5:1.5b"
+
+    events: list[dict] = []
+    shield = PrivacyShield(AppConfig(blocked_window_titles=[], blocked_processes=[]))
+    agent = AgentController(
+        config=cfg,
+        driver=drv,
+        router=_StreamRouter(),  # type: ignore[arg-type]
+        shield=shield,
+        audit=AuditLogger(tmp_path / "audit.jsonl", shield),
+        on_event=events.append,
+    )
+    agent.run_goal_sync("search lo-fi")
+    # Proves line 1 executed BEFORE line 2 was even emitted!
+    assert exec_order == ["emit:1", "exec:type", "emit:2", "exec:hotkey", "emit:3"]
+    timings = [e for e in events if e.get("type") == "timing"]
+    assert timings and timings[-1]["stream_lines"] is True
+    assert "first_action_ms" in timings[-1]
+
+    # Verify destructive line command is blocked on non-destructive goal!
+    drv.execute.reset_mock()
+    exec_order.clear()
+
+    class _BadStreamRouter:
+        budget = SimpleNamespace(count=0, daily_limit=50)
+
+        def chat_stream_lines(self, _msgs, *, vision=False, override_budget=False, on_line):
+            on_line('close "Edge"')
+            return 'close "Edge"', "ollama/qwen2.5:1.5b"
+
+    agent2 = AgentController(
+        config=cfg,
+        driver=drv,
+        router=_BadStreamRouter(),  # type: ignore[arg-type]
+        shield=shield,
+        audit=AuditLogger(tmp_path / "audit2.jsonl", shield),
+        on_event=events.append,
+    )
+    agent2.run_goal_sync("scroll down on the feed")
+    drv.execute.assert_not_called()
+
+    # Verify pipe-joined streaming line executes both actions sequentially.
+    drv.execute.reset_mock()
+    exec_order.clear()
+
+    class _PipeStreamRouter:
+        budget = SimpleNamespace(count=0, daily_limit=50)
+
+        def chat_stream_lines(self, _msgs, *, vision=False, override_budget=False, on_line):
+            on_line('type #1 "lo-fi" | key enter')
+            on_line('done "Searched"')
+            return 'type #1 "lo-fi" | key enter\ndone "Searched"', "ollama/qwen2.5:1.5b"
+
+    agent3 = AgentController(
+        config=cfg,
+        driver=drv,
+        router=_PipeStreamRouter(),  # type: ignore[arg-type]
+        shield=shield,
+        audit=AuditLogger(tmp_path / "audit3.jsonl", shield),
+        on_event=events.append,
+    )
+    agent3.run_goal_sync("search lo-fi")
+    assert exec_order == ["exec:type", "exec:hotkey"]
+
+
+def test_user_takeover_monitor_mouse_and_double_esc() -> None:
+    from open_skydive.driver.win32_input import UserTakeoverMonitor
+
+    mon = UserTakeoverMonitor(move_threshold_px=48, target_tolerance_px=40, double_esc_window_s=0.55)
+    assert mon.check_cursor_sample((100, 100), 1.0) is None
+    # Small jitter does not trigger
+    assert mon.check_cursor_sample((110, 105), 1.05) is None
+    # Synthetic agent move suppresses jump during grace window
+    mon.mark_agent_move(500, 400, now=1.1, grace_s=0.35)
+    assert mon.check_cursor_sample((505, 402), 1.2) is None
+    # Physical jump outside grace window triggers takeover
+    assert mon.check_cursor_sample((700, 402), 2.0) == "User moved mouse"
+    # Single Esc does not trigger; second rising edge within 0.55s triggers
+    assert mon.check_esc_edge(True, 3.0) is None
+    assert mon.check_esc_edge(True, 3.1) is None  # held key
+    assert mon.check_esc_edge(False, 3.15) is None
+    assert mon.check_esc_edge(True, 3.4) == "User pressed double-Esc"
+
+
+def test_ws_proto_handshake_and_frame_roundtrip() -> None:
+    import socket
+    from open_skydive.ws_proto import compute_accept_key, encode_text_frame, read_frame, OPCODE_TEXT
+
+    assert compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    a, b = socket.socketpair()
+    try:
+        a.sendall(encode_text_frame('{"type":"mic_auto","enabled":true}', mask=b"\x12\x34\x56\x78"))
+        frame = read_frame(b)
+        assert frame is not None
+        op, payload = frame
+        assert op == OPCODE_TEXT
+        assert payload.decode("utf-8") == '{"type":"mic_auto","enabled":true}'
+    finally:
+        a.close()
+        b.close()
+
+
+def test_mask_password_regions_overwrites_password_pixels_only() -> None:
+    from PIL import Image
+    from open_skydive.driver.win32_capture import mask_password_regions
+
+    img = Image.new("RGB", (200, 100), (240, 240, 240))
+    els = [
+        UIElement(id=1, role="edit", name="Password", rect=Rect(20, 20, 120, 60), state="", is_password=True),
+        UIElement(id=2, role="edit", name="Email", rect=Rect(20, 70, 120, 90), state="", is_password=False),
+    ]
+    masked = mask_password_regions(img, els, Rect(0, 0, 200, 100))
+    # Password region masked dark
+    assert masked.getpixel((25, 25)) == (20, 24, 32)
+    # Non-password region untouched
+    assert masked.getpixel((50, 80)) == (240, 240, 240)
+    assert img.getpixel((25, 25)) == (240, 240, 240)
+
+
+def test_agent_preview_and_guide_mode_skips_execute(tmp_path: Path) -> None:
+    cfg = AppConfig(vision_enabled=False, stream_line_commands=True, guide_mode=True, max_calls_per_task=2)
+    win = WindowInfo(hwnd=93, title="YouTube - Edge", process_name="msedge.exe", rect=Rect(0, 0, 1920, 1080))
+    el = UIElement(id=1, role="button", name="Play", rect=Rect(100, 200, 180, 240), state="")
+    obs = Observation(window=win, elements=[el], image_jpeg=None, image_size=None, region_hash="0" * 16, used_vision=False)
+    drv = MagicMock()
+    drv._live_cache = None
+    drv.is_corner_failsafe.return_value = False
+    drv.is_elevated.return_value = False
+    drv.active_window_info.return_value = win
+    drv.observe.return_value = obs
+
+    class _GuideRouter:
+        budget = SimpleNamespace(count=0, daily_limit=50)
+
+        def chat_stream_lines(self, _msgs, *, vision=False, override_budget=False, on_line):
+            on_line("click #1")
+            on_line('done "Pointed"')
+            return 'click #1\ndone "Pointed"', "ollama/qwen2.5:1.5b"
+
+    events: list[dict] = []
+    shield = PrivacyShield(AppConfig(blocked_window_titles=[], blocked_processes=[]))
+    agent = AgentController(
+        config=cfg,
+        driver=drv,
+        router=_GuideRouter(),  # type: ignore[arg-type]
+        shield=shield,
+        audit=AuditLogger(tmp_path / "guide_audit.jsonl", shield),
+        on_event=events.append,
+    )
+    agent.run_goal_sync("click play")
+    drv.preview_action.assert_called_once()
+    drv.execute.assert_not_called()
+    assert any(e.get("type") == "guide" and "Play" in str(e.get("message") or "") for e in events)

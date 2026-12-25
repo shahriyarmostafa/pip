@@ -100,6 +100,39 @@ class OptionalVoiceSTT:
         self._auto_active: bool = False
         self._model: Any = None
         self._model_lock = threading.Lock()
+        self._early_lock = threading.Lock()
+        self._early_gen = 0
+        self._early_in_flight = False
+        self._early_result: tuple[int, str] | None = None
+        self._early_done = threading.Event()
+        self._early_done.set()
+
+    def _invalidate_early(self) -> None:
+        with self._early_lock:
+            self._early_gen += 1
+            self._early_in_flight = False
+            self._early_result = None
+            self._early_done.set()
+
+    def consume_early_transcript(self, max_wait_s: float = 0.18) -> str | None:
+        """Return pre-computed early transcript if still valid, waiting briefly if in flight."""
+        with self._early_lock:
+            target_gen = self._early_gen
+            if self._early_result is not None and self._early_result[0] == target_gen:
+                txt = self._early_result[1]
+                self._early_result = None
+                return txt
+            in_flight = self._early_in_flight
+            done_evt = self._early_done
+        if not in_flight:
+            return None
+        done_evt.wait(timeout=max(0.0, float(max_wait_s)))
+        with self._early_lock:
+            if self._early_result is not None and self._early_result[0] == target_gen:
+                txt = self._early_result[1]
+                self._early_result = None
+                return txt
+        return None
 
     def current_level(self) -> float:
         """Return latest normalized microphone RMS level in [0.0, 1.0]."""
@@ -311,6 +344,7 @@ class OptionalVoiceSTT:
 
     def pause_auto_listen(self) -> None:
         """Temporarily pause auto-listen detection (e.g. while agent acts/speaks)."""
+        self._invalidate_early()
         with self._lock:
             self._auto_paused = True
             self._level = 0.0
@@ -322,6 +356,7 @@ class OptionalVoiceSTT:
 
     def stop_auto_listen(self) -> None:
         """Stop and close the continuous auto-listen microphone stream."""
+        self._invalidate_early()
         with self._lock:
             stream = self._auto_stream
             self._auto_stream = None
@@ -341,8 +376,10 @@ class OptionalVoiceSTT:
         silence_seconds: float = 0.90,
         speech_threshold: float = 0.012,
         short_silence_seconds: float | None = None,
+        early_stt: bool = True,
+        early_pause_seconds: float = 0.12,
     ) -> None:
-        """Continuously monitor mic with pre-roll + silence auto-stop for hands-free commands."""
+        """Continuously monitor mic with pre-roll, early STT mid-pause, and silence auto-stop."""
         self._require_available()
         self.stop_monitor()
         self.stop_auto_listen()
@@ -357,10 +394,34 @@ class OptionalVoiceSTT:
             "speech_frames": 0,
             "voiced_frames": 0,
             "silence_frames": 0,
+            "early_started": False,
             "chunks": [],
             "preroll": deque(maxlen=15),
         }
         rec_rate_box = [self._sample_rate]
+
+        def _launch_early(early_chunks: list[Any], rec_rate: int) -> None:
+            with self._early_lock:
+                self._early_gen += 1
+                my_gen = self._early_gen
+                self._early_in_flight = True
+                self._early_result = None
+                self._early_done.clear()
+
+            def _worker() -> None:
+                text = ""
+                try:
+                    audio_arr = numpy.concatenate(early_chunks, axis=0).reshape(-1)
+                    text = self.transcribe_audio(audio_arr, rec_rate)
+                except Exception:
+                    text = ""
+                with self._early_lock:
+                    if my_gen == self._early_gen:
+                        self._early_result = (my_gen, text)
+                        self._early_in_flight = False
+                        self._early_done.set()
+
+            threading.Thread(target=_worker, name="open-skydive-earlystt", daemon=True).start()
 
         def _auto_cb(indata: Any, frames: int, _time_info: Any, _status: Any) -> None:
             with self._lock:
@@ -375,6 +436,7 @@ class OptionalVoiceSTT:
                 state["speech_frames"] = 0
                 state["voiced_frames"] = 0
                 state["silence_frames"] = 0
+                state["early_started"] = False
                 state["chunks"].clear()
                 state["preroll"].clear()
                 with self._lock:
@@ -387,6 +449,7 @@ class OptionalVoiceSTT:
             rate = max(1, rec_rate_box[0])
             min_speech_frames = int(rate * 0.22)
             max_silence_frames = int(rate * silence_seconds)
+            early_frames = int(rate * max(0.06, float(early_pause_seconds)))
             eff_short = (
                 short_silence_seconds
                 if short_silence_seconds is not None
@@ -409,6 +472,7 @@ class OptionalVoiceSTT:
                     state["speech_frames"] = sum(int(c.shape[0]) for c in state["chunks"])
                     state["voiced_frames"] = frames
                     state["silence_frames"] = 0
+                    state["early_started"] = False
                     threading.Thread(target=on_speech_start, daemon=True).start()
                 return
 
@@ -420,10 +484,23 @@ class OptionalVoiceSTT:
                 state["silence_frames"] += frames
             else:
                 state["silence_frames"] = 0
+                if state["early_started"]:
+                    state["early_started"] = False
+                    self._invalidate_early()
 
             needed_silence = (
                 short_silence_frames if state["speech_frames"] <= short_utt_frames else max_silence_frames
             )
+            if (
+                early_stt
+                and not state["early_started"]
+                and state["voiced_frames"] >= int(rate * 0.18)
+                and state["silence_frames"] >= early_frames
+                and state["silence_frames"] < needed_silence
+            ):
+                state["early_started"] = True
+                _launch_early(list(state["chunks"]), rec_rate_box[0])
+
             done_silence = (
                 state["silence_frames"] >= needed_silence
                 and state["speech_frames"] >= min_speech_frames
@@ -437,7 +514,11 @@ class OptionalVoiceSTT:
                 state["speech_frames"] = 0
                 state["voiced_frames"] = 0
                 state["silence_frames"] = 0
+                state["early_started"] = False
+                if done_max:
+                    self._invalidate_early()
                 if voiced < int(rate * 0.18):
+                    self._invalidate_early()
                     # Drop brief coughs/clicks/sniffs without pausing mic or invoking STT.
                     return
                 with self._lock:

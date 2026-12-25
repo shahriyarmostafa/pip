@@ -80,6 +80,227 @@ def _redact_history_content(content: Any, shield: PrivacyShield) -> Any:
     return content
 
 
+_LINE_SYSTEM_PROMPT = (
+    "Windows UI agent. Output ONLY 1 command per line. No JSON, no markdown, no pipes, no extra text.\n"
+    "Commands:\n"
+    "click #N\n"
+    "double #N\n"
+    "right #N\n"
+    "click X Y\n"
+    'type #N "text"\n'
+    'type "text"\n'
+    "key ctrl+s\n"
+    "scroll down 5\n"
+    'open "app or https://url"\n'
+    'focus "win"\n'
+    'minimize "win"\n'
+    'maximize "win"\n'
+    'close "win"\n'
+    "wait 0.5\n"
+    'ask "question"\n'
+    'done "msg"\n'
+    "Example:\n"
+    'type #3 "lo-fi beats"\n'
+    "key enter\n"
+    'done "Searched"\n'
+    "Rules: act directly if app is active in Win:; NEVER invent #N not in Elements; "
+    "if Elements is (none), use ask or open; NEVER use close for browser tabs (use key ctrl+w); "
+    "put each command on its own line; end with done when goal is complete."
+)
+
+_LINE_PREFIX_NOISE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_QUOTED_STR_RE = re.compile(r'"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'')
+
+
+def _unquote_match(m: re.Match[str] | None) -> str:
+    if m is None:
+        return ""
+    raw = m.group(1) if m.group(1) is not None else (m.group(2) or "")
+    return raw.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+
+
+def split_unquoted_pipes(raw_line: str) -> list[str]:
+    """Split a line on '|' characters that appear outside single or double quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in raw_line or "":
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quote is not None:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            buf.append(ch)
+        elif ch == "|":
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def parse_line_command(raw_line: str) -> Action | None:
+    """Parse one compact streaming line command into a validated Action (or None for noise/fences)."""
+    line = (raw_line or "").strip()
+    if not line or line.startswith(("```", "//", "#")):
+        return None
+    line = _LINE_PREFIX_NOISE_RE.sub("", line).strip()
+    if line.startswith("`") and line.endswith("`") and len(line) >= 2:
+        line = line[1:-1].strip()
+    if not line:
+        return None
+
+    m_low = re.match(r"^([a-zA-Z_]+)(?:\s+(.*))?$", line)
+    if not m_low:
+        return None
+    verb = m_low.group(1).lower()
+    rest = (m_low.group(2) or "").strip()
+
+    if verb in ("click", "press", "tap", "double", "double_click", "right", "right_click"):
+        act_type = (
+            "double_click" if verb in ("double", "double_click")
+            else ("right_click" if verb in ("right", "right_click") else "click")
+        )
+        m_id = re.fullmatch(r"#(\d+)", rest)
+        if m_id:
+            return Action(type=act_type, target_id=int(m_id.group(1)))
+        m_xy = re.fullmatch(r"(-?\d+)\s+(-?\d+)", rest)
+        if m_xy:
+            return Action(type=act_type, x=int(m_xy.group(1)), y=int(m_xy.group(2)))
+        if verb == "press" and rest:
+            keys = [k.strip().lower() for k in re.split(r"[+\s]+", rest) if k.strip()]
+            return Action(type="hotkey", keys=keys) if keys else None
+        return None
+
+    if verb == "type":
+        m_id_q = re.match(r'^#(\d+)\s+(.+)$', rest)
+        if m_id_q:
+            tid = int(m_id_q.group(1))
+            tail = m_id_q.group(2).strip()
+            if tail and tail[0] in ('"', "'"):
+                qm = _QUOTED_STR_RE.match(tail)
+                txt = _unquote_match(qm) if qm else tail.strip('"\'')
+            else:
+                txt = tail.strip('"\'')
+            return Action(type="type", target_id=tid, text=txt)
+        if rest and rest[0] in ('"', "'"):
+            qm = _QUOTED_STR_RE.match(rest)
+            txt = _unquote_match(qm) if qm else rest.strip('"\'')
+        else:
+            txt = rest.strip('"\'')
+        return Action(type="type", text=txt) if rest else None
+
+    if verb in ("key", "hotkey"):
+        if not rest:
+            return None
+        cleaned_k = rest.strip('"\'')
+        keys = [k.strip().lower() for k in re.split(r"[+\s]+", cleaned_k) if k.strip()]
+        return Action(type="hotkey", keys=keys) if keys else None
+
+    if verb == "scroll":
+        parts = rest.split()
+        direction = parts[0].lower() if parts else "down"
+        if direction not in ("up", "down"):
+            return None
+        amount = 5
+        if len(parts) >= 2 and re.fullmatch(r"\d+", parts[1]):
+            amount = max(1, min(30, int(parts[1])))
+        return Action(type="scroll", direction=direction, amount=amount)
+
+    if verb in ("open", "open_app"):
+        qm = _QUOTED_STR_RE.fullmatch(rest)
+        app = _unquote_match(qm) if qm else rest.strip('"\'')
+        return Action(type="open_app", app=app) if app else None
+
+    if verb in ("focus", "focus_window", "minimize", "minimize_window", "maximize", "maximize_window", "close", "close_window"):
+        canon = {
+            "focus": "focus_window", "focus_window": "focus_window",
+            "minimize": "minimize_window", "minimize_window": "minimize_window",
+            "maximize": "maximize_window", "maximize_window": "maximize_window",
+            "close": "close_window", "close_window": "close_window",
+        }[verb]
+        if not rest:
+            return None if canon == "focus_window" else Action(type=canon, window_title=None)
+        qm = _QUOTED_STR_RE.fullmatch(rest)
+        wt = _unquote_match(qm) if qm else rest.strip('"\'')
+        return Action(type=canon, window_title=wt or None)
+
+    if verb == "wait":
+        try:
+            sec = float(rest.rstrip("sS"))
+            return Action(type="wait", seconds=max(0.0, min(10.0, sec)))
+        except ValueError:
+            return None
+
+    if verb in ("ask", "ask_user"):
+        qm = _QUOTED_STR_RE.fullmatch(rest)
+        q = _unquote_match(qm) if qm else rest.strip('"\'')
+        return Action(type="ask_user", question=q or "Please clarify how to proceed.")
+
+    if verb == "done":
+        qm = _QUOTED_STR_RE.fullmatch(rest)
+        msg = _unquote_match(qm) if qm else rest.strip('"\'')
+        return Action(type="done", message=msg or "Done")
+
+    return None
+
+
+def parse_line_commands(raw_text: str, max_actions: int = 5) -> PlanResponse:
+    """Parse multi-line streaming command output into a PlanResponse."""
+    actions: list[Action] = []
+    done = False
+    for raw_line in (raw_text or "").splitlines():
+        for seg in split_unquoted_pipes(raw_line):
+            act = parse_line_command(seg)
+            if act is None:
+                continue
+            actions.append(act)
+            if act.type == "done":
+                done = True
+                break
+            if len(actions) >= max(1, max_actions):
+                break
+        if done or len(actions) >= max(1, max_actions):
+            break
+    return PlanResponse(thought="", speak="", requires_confirm=False, actions=actions, done=done)
+
+
+def build_stream_line_messages(
+    goal: str,
+    obs: Observation,
+    session_history: list[dict[str, Any]],
+    shield: PrivacyShield,
+    use_vision: bool = False,
+    last_feedback: str = "",
+) -> list[dict[str, Any]]:
+    """Build compact messages instructing the model to emit 1-line streaming commands."""
+    msgs = build_messages(
+        goal,
+        obs,
+        session_history,
+        shield,
+        use_vision=use_vision,
+        last_feedback=last_feedback,
+    )
+    if msgs and msgs[0].get("role") == "system":
+        msgs[0] = {"role": "system", "content": _LINE_SYSTEM_PROMPT}
+    return msgs
+
+
 def _format_elements(obs: Observation, shield: PrivacyShield) -> str:
     filtered = shield.filter_elements(obs.elements)
     if not filtered:

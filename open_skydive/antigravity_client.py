@@ -614,6 +614,52 @@ class AntigravityClient:
         reply = self.send_prompt(prompt, timeout=timeout)
         return _strip_json_fences(reply)
 
+    def stream_desktop_lines(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        on_line: Callable[[str], None],
+        timeout: float | None = None,
+    ) -> str:
+        """Stream 1-command-per-line output and invoke on_line as soon as each newline arrives."""
+        prompt, jpeg_bytes = _flatten_messages_for_prompt(
+            messages,
+            self._vision_image_path,
+            compact=(self._turns > 0),
+        )
+        if jpeg_bytes and self._vision_image_path is not None:
+            self._write_vision_image(jpeg_bytes)
+        if jpeg_bytes and self._vision_image_path is not None:
+            prompt = prompt.replace(
+                "one compact raw JSON object matching the schema below.",
+                "1 command per line (no JSON, no markdown).",
+            )
+        elif self._turns > 0:
+            prompt = prompt.replace(
+                "No tools. Reply ONLY one compact raw JSON action object:",
+                "No tools. Reply ONLY 1 command per line:",
+            )
+        else:
+            prompt = prompt.replace(
+                "Reply ONLY with one compact raw JSON object matching the exact schema requested below.",
+                "Reply ONLY with 1 command per line (no markdown, no explanation, no JSON).",
+            )
+        buf = ""
+
+        def _on_tok(tok: str) -> None:
+            nonlocal buf
+            buf += tok
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                if line.strip():
+                    on_line(line.strip())
+
+        reply = self.send_prompt(prompt, on_token=_on_tok, timeout=timeout)
+        if buf.strip():
+            on_line(buf.strip())
+            buf = ""
+        return reply
+
     def answer_with_image(
         self,
         prompt: str,

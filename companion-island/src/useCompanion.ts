@@ -503,7 +503,7 @@ export function useCompanion() {
   const sendLatest = useRef(send);
   sendLatest.current = send;
 
-  // Always-on hands-free voice loop: stays ready continuously without touching mouse or keyboard.
+  // Always-on hands-free voice loop: persistent local WebSocket with HTTP fallback.
   useEffect(() => {
     if (!settings.handsFree || settings.backend !== 'skydive') {
       fetch(`${VOICE_URL}/mic/auto/stop`, { method: 'POST' }).catch(() => {});
@@ -513,62 +513,99 @@ export function useCompanion() {
     let sawHearing = false;
     let sawTrans = false;
     let lastAutoStartAt = performance.now();
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
 
     fetch(`${VOICE_URL}/mic/auto/start`, { method: 'POST', signal: AbortSignal.timeout(4000) }).catch(() => {});
 
-    const pollId = window.setInterval(async () => {
+    const applyMicStatus = (st: {
+      enabled: boolean; paused: boolean; hearing: boolean; transcribing: boolean;
+      seq: number; text: string; level: number; error: string;
+    }) => {
       if (!alive) return;
+      if (autoSeqRef.current < 0) autoSeqRef.current = st.seq;
+      if (st.seq < autoSeqRef.current) autoSeqRef.current = st.seq;
+      if (!st.enabled && !st.error && performance.now() - lastAutoStartAt > 1500) {
+        lastAutoStartAt = performance.now();
+        fetch(`${VOICE_URL}/mic/auto/start`, { method: 'POST' }).catch(() => {});
+      }
+      if (st.hearing && !st.paused) {
+        sawHearing = true;
+        audio.setExternalLevel(st.level);
+        if (live.current.state.open) {
+          dispatch({ type: 'open', open: false });
+        }
+        const act = live.current.state.activity;
+        if (act === 'idle' || act === 'completed' || act === 'interrupted') {
+          emit('listening');
+          react('curious');
+        }
+      } else if (st.transcribing && !sawTrans) {
+        sawTrans = true;
+        sawHearing = false;
+        audio.setExternalLevel(null);
+        emit('processing');
+      } else if (!st.hearing && !st.transcribing && (sawHearing || sawTrans)) {
+        sawHearing = false;
+        sawTrans = false;
+        audio.setExternalLevel(null);
+        if (live.current.state.activity === 'listening') emit('idle');
+      }
+      if (st.seq > autoSeqRef.current && st.text) {
+        autoSeqRef.current = st.seq;
+        sawHearing = false;
+        sawTrans = false;
+        audio.setExternalLevel(null);
+        fetch(`${VOICE_URL}/mic/auto/pause`, { method: 'POST' }).catch(() => {});
+        dispatch({ type: 'open', open: false });
+        showCaption({ text: '', heard: st.text, streaming: true });
+        sendLatest.current(st.text, { voice: true });
+      }
+    };
+
+    const connectWs = () => {
+      if (!alive) return;
+      try {
+        const wsUrl = VOICE_URL.replace(/^http/i, 'ws') + '/ws';
+        ws = new WebSocket(wsUrl);
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as { type?: string; data?: any };
+            if (msg.type === 'mic_auto' && msg.data) {
+              applyMicStatus(msg.data);
+            } else if (msg.type === 'guide' && msg.data?.message) {
+              showCaption({ text: String(msg.data.message), heard: '', streaming: false });
+            }
+          } catch { /* ignore malformed frame */ }
+        };
+        ws.onclose = () => {
+          ws = null;
+          if (!alive) return;
+          reconnectTimer = window.setTimeout(connectWs, 600);
+        };
+        ws.onerror = () => {
+          try { ws?.close(); } catch { /* ignore */ }
+        };
+      } catch {
+        if (alive) reconnectTimer = window.setTimeout(connectWs, 600);
+      }
+    };
+    connectWs();
+
+    const fallbackPollId = window.setInterval(async () => {
+      if (!alive || (ws && ws.readyState === WebSocket.OPEN)) return;
       try {
         const r = await fetch(`${VOICE_URL}/mic/auto/status`);
         if (!r.ok || !alive) return;
-        const st = await r.json() as {
-          enabled: boolean; paused: boolean; hearing: boolean; transcribing: boolean;
-          seq: number; text: string; level: number; error: string;
-        };
-        if (autoSeqRef.current < 0) autoSeqRef.current = st.seq;
-        if (st.seq < autoSeqRef.current) autoSeqRef.current = st.seq;
-        if (!st.enabled && !st.error && performance.now() - lastAutoStartAt > 1500) {
-          lastAutoStartAt = performance.now();
-          fetch(`${VOICE_URL}/mic/auto/start`, { method: 'POST' }).catch(() => {});
-        }
-        if (st.hearing && !st.paused) {
-          sawHearing = true;
-          audio.setExternalLevel(st.level);
-          if (live.current.state.open) {
-            dispatch({ type: 'open', open: false });
-          }
-          const act = live.current.state.activity;
-          if (act === 'idle' || act === 'completed' || act === 'interrupted') {
-            emit('listening');
-            react('curious');
-          }
-        } else if (st.transcribing && !sawTrans) {
-          sawTrans = true;
-          sawHearing = false;
-          audio.setExternalLevel(null);
-          emit('processing');
-        } else if (!st.hearing && !st.transcribing && (sawHearing || sawTrans)) {
-          sawHearing = false;
-          sawTrans = false;
-          audio.setExternalLevel(null);
-          if (live.current.state.activity === 'listening') emit('idle');
-        }
-        if (st.seq > autoSeqRef.current && st.text) {
-          autoSeqRef.current = st.seq;
-          sawHearing = false;
-          sawTrans = false;
-          audio.setExternalLevel(null);
-          fetch(`${VOICE_URL}/mic/auto/pause`, { method: 'POST' }).catch(() => {});
-          dispatch({ type: 'open', open: false });
-          showCaption({ text: '', heard: st.text, streaming: true });
-          sendLatest.current(st.text, { voice: true });
-        }
+        applyMicStatus(await r.json());
       } catch { /* sidecar restarting */ }
-    }, 70);
+    }, 250);
 
     return () => {
       alive = false;
-      clearInterval(pollId);
+      clearInterval(fallbackPollId);
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      try { ws?.close(); } catch { /* ignore */ }
       clearTimeout(autoResumeTimer.current);
       audio.setExternalLevel(null);
     };

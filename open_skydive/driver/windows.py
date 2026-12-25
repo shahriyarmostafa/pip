@@ -310,8 +310,73 @@ class WindowsDriver(PlatformDriver):
         self._on_before_hover = on_before_hover
         self._live_cache = live_cache
         self._kill_switch = win32_input.KillSwitch()
+        self._takeover = win32_input.UserTakeoverMonitor()
+        self._rust_backoff_until = 0.0
         if init_dpi:
             win32_input.ensure_dpi_awareness()
+
+    def _try_rust_observe(self, max_nodes: int) -> Observation | None:
+        if sys.platform != "win32" or time.monotonic() < self._rust_backoff_until:
+            return None
+        try:
+            import http.client
+
+            conn = http.client.HTTPConnection("127.0.0.1", 17421, timeout=0.12)
+            try:
+                conn.request("GET", f"/observe?max_nodes={int(max_nodes)}&include_screenshot=0")
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    self._rust_backoff_until = time.monotonic() + 10.0
+                    return None
+                data = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+            w = data.get("window") or {}
+            wr = w.get("rect") or {}
+            win = WindowInfo(
+                hwnd=int(w.get("hwnd") or 0),
+                title=str(w.get("title") or ""),
+                process_name=str(w.get("process_name") or ""),
+                rect=Rect(
+                    int(wr.get("left") or 0),
+                    int(wr.get("top") or 0),
+                    int(wr.get("right") or 0),
+                    int(wr.get("bottom") or 0),
+                ),
+                is_elevated=bool(w.get("is_elevated", False)),
+            )
+            if not win.hwnd or win32_uia.is_overlay_window(win):
+                return None
+            els: list[UIElement] = []
+            for raw_el in data.get("elements") or []:
+                er = raw_el.get("rect") or {}
+                els.append(
+                    UIElement(
+                        id=int(raw_el.get("id") or (len(els) + 1)),
+                        role=str(raw_el.get("role") or "control"),
+                        name=str(raw_el.get("name") or ""),
+                        rect=Rect(
+                            int(er.get("left") or 0),
+                            int(er.get("top") or 0),
+                            int(er.get("right") or 0),
+                            int(er.get("bottom") or 0),
+                        ),
+                        state=str(raw_el.get("state") or ""),
+                        value=str(raw_el.get("value") or ""),
+                        is_password=bool(raw_el.get("is_password", False)),
+                    )
+                )
+            return Observation(
+                window=win,
+                elements=els,
+                image_jpeg=None,
+                image_size=None,
+                region_hash="",
+                used_vision=False,
+            )
+        except Exception:
+            self._rust_backoff_until = time.monotonic() + 10.0
+            return None
 
     def active_window_info(self) -> WindowInfo:
         return win32_uia.get_active_window_info()
@@ -356,6 +421,10 @@ class WindowsDriver(PlatformDriver):
                         used_vision=True,
                     )
         if elements is None:
+            if not include_screenshot:
+                rust_obs = self._try_rust_observe(max_nodes=max_nodes)
+                if rust_obs is not None and rust_obs.elements:
+                    return rust_obs
             elements = win32_uia.extract_interactive_elements(window.hwnd, max_nodes=max_nodes)
             if (
                 sys.platform == "win32"
@@ -431,14 +500,24 @@ class WindowsDriver(PlatformDriver):
         return win32_capture.compute_image_hash(img)
 
     def _notify_pointer(self, x: int, y: int) -> None:
+        self._takeover.mark_agent_move(x, y)
         if self._on_before_pointer is not None:
             self._on_before_pointer(x, y)
 
     def _notify_hover(self, x: int, y: int) -> None:
         if self._on_before_hover is not None:
             self._on_before_hover(x, y)
-        elif self._on_before_pointer is not None:
-            self._on_before_pointer(x, y)
+
+    def preview_action(self, action: Action, elements: list[UIElement]) -> None:
+        if action.type not in ("click", "double_click", "right_click", "hover", "type"):
+            return
+        if action.type == "type" and action.target_id is None and (action.x is None or action.y is None):
+            return
+        try:
+            x, y = _resolve_target_point(action, elements)
+        except Exception:
+            return
+        self._notify_hover(x, y)
 
     def execute(self, action: Action, elements: list[UIElement]) -> None:
         kind = action.type
@@ -538,8 +617,10 @@ class WindowsDriver(PlatformDriver):
 
     def arm_kill_switch(self, callback: Callable[[], None], hotkey: str = "F12") -> None:
         self._kill_switch.arm(callback, hotkey=hotkey)
+        self._takeover.arm(lambda _reason: callback())
 
     def disarm_kill_switch(self) -> None:
+        self._takeover.disarm()
         self._kill_switch.disarm()
 
     def is_corner_failsafe(self) -> bool:

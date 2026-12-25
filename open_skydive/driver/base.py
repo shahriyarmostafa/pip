@@ -52,3 +52,7 @@ class PlatformDriver(ABC):
     def focus_hwnd(self, hwnd: int) -> bool:
         """Optionally restore foreground focus to hwnd; default is a safe no-op."""
         return False
+
+    def preview_action(self, action: Action, elements: list[UIElement]) -> None:
+        """Optionally glide the pointer overlay to an action target before execution."""
+        return

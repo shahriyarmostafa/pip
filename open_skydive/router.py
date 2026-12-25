@@ -227,7 +227,9 @@ _COMPLEX_REASONING_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPLEX_VISUAL_RE = re.compile(
-    r"\b(?:on\s+my\s+screen|see\s+(?:my|the)\s+screen|what\s+do\s+you\s+see|screenshot|icon|image|chart|color|colour|describe)\b",
+    r"\b(?:on\s+my\s+screen|see\s+(?:my|the)\s+screen|what\s+do\s+you\s+see|screenshot|icon|image|chart|describe|"
+    r"(?:button|icon|text|background|theme|badge|pixel|screen|window)\s+(?:color|colour)s?|"
+    r"(?:color|colour)\s+(?:of\s+(?:the|this|that)\s+(?:button|icon|text|background|theme|badge|screen|window)|on\s+(?:my|the)\s+screen))\b",
     re.IGNORECASE,
 )
 
@@ -606,6 +608,152 @@ class OpenRouterClient:
 
         self._audit_ollama_call(model_name, vision, resp.status_code, req_bytes, resp_bytes)
         return content, f"ollama/{model_name}"
+
+    def _chat_ollama_stream_lines(
+        self,
+        messages: list[dict[str, Any]],
+        vision: bool,
+        *,
+        on_line: Any,
+        keep_alive: str = "30m",
+    ) -> tuple[str, str]:
+        """Stream compact 1-line commands from local Ollama without JSON grammar overhead."""
+        url = self._ollama_url("/api/chat")
+        model_name = str(getattr(self._config, "ollama_model", "qwen2.5:1.5b") or "qwen2.5:1.5b").strip()
+        ollama_messages = _convert_messages_for_ollama(_trim_elements_for_local(messages, max_elements=16))
+        body = json.dumps(
+            {
+                "model": model_name,
+                "messages": ollama_messages,
+                "stream": True,
+                "think": False,
+                "keep_alive": keep_alive,
+                "options": {
+                    "num_ctx": 1024,
+                    "num_predict": 80,
+                    "num_thread": 4,
+                    "temperature": 0.1,
+                    "repeat_penalty": 1.1,
+                },
+            }
+        ).encode("utf-8")
+        req_bytes = len(body)
+        parts: list[str] = []
+        buf = ""
+        try:
+            with self._http_client.stream(
+                "POST",
+                url,
+                content=body,
+                headers={"Content-Type": "application/json"},
+                timeout=httpx.Timeout(60.0, connect=2.0),
+            ) as resp:
+                if resp.status_code >= 400:
+                    self._audit_ollama_call(model_name, vision, resp.status_code, req_bytes, 0)
+                    raise NoFreeModelError(f"Local Ollama error {resp.status_code} ({model_name})")
+                for raw_line in resp.iter_lines():
+                    if not raw_line:
+                        continue
+                    chunk = json.loads(raw_line)
+                    tok = ((chunk.get("message") or {}).get("content")) or ""
+                    if tok:
+                        s_tok = str(tok)
+                        parts.append(s_tok)
+                        buf += s_tok
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            if line.strip():
+                                on_line(line.strip())
+                    if chunk.get("done"):
+                        break
+        except httpx.TimeoutException:
+            self._audit_ollama_call(model_name, vision, "timeout", req_bytes, 0)
+            raise NoFreeModelError(f"Local Ollama timed out ({model_name})")
+        except httpx.HTTPError:
+            self._audit_ollama_call(model_name, vision, "offline", req_bytes, 0)
+            raise NoFreeModelError(f"Local Ollama unreachable at {url}")
+        if buf.strip():
+            on_line(buf.strip())
+        content = "".join(parts)
+        self._audit_ollama_call(model_name, vision, 200, req_bytes, len(content.encode("utf-8")))
+        return content, f"ollama/{model_name}"
+
+    def chat_stream_lines(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        vision: bool = False,
+        override_budget: bool = False,
+        on_line: Any,
+    ) -> tuple[str, str]:
+        """Stream 1-command-per-line actions using the active routing mode."""
+        provider = str(getattr(self._config, "llm_provider", "openrouter") or "openrouter").strip().lower()
+        if provider == "ollama":
+            self.last_route_mode = "local"
+            self.last_route_reason = ""
+            return self._chat_ollama_stream_lines(messages, vision, on_line=on_line, keep_alive="30m")
+
+        if provider == "antigravity":
+            pref = str(getattr(self._config, "routing_mode", "auto") or "auto").strip().lower()
+            if pref == "offline":
+                self.last_route_mode = "offline"
+                self.last_route_reason = "Offline mode"
+                return self._chat_ollama_stream_lines(_strip_images_from_messages(messages), False, on_line=on_line, keep_alive="30m")
+            if pref == "local":
+                self.last_route_mode = "local"
+                self.last_route_reason = "Local Qwen mode"
+                return self._chat_ollama_stream_lines(_strip_images_from_messages(messages), False, on_line=on_line, keep_alive="30m")
+
+            agy = self._antigravity_client
+            conn = self._connectivity
+            online = bool(conn.cached_online() if hasattr(conn, "cached_online") else conn.is_online())
+            user_text = _extract_last_user_text(messages)
+            goal_text = _extract_goal_line(user_text)
+            has_feedback = "Last feedback:" in user_text
+            if pref == "smart" and not (vision or has_feedback or is_complex_prompt(goal_text)):
+                self.last_route_mode = "local"
+                self.last_route_reason = "Smart · Local Qwen"
+                return self._chat_ollama_stream_lines(_strip_images_from_messages(messages), False, on_line=on_line, keep_alive="30m")
+
+            if online and agy is not None and agy.available() and hasattr(agy, "stream_desktop_lines"):
+                model_id = str(getattr(agy, "model", "gemini-helium-low") or "gemini-helium-low")
+                try:
+                    content = agy.stream_desktop_lines(messages, on_line=on_line)
+                    if isinstance(content, str) and content.strip():
+                        self._connectivity.mark(True)
+                        self.last_route_mode = "antigravity"
+                        self.last_route_reason = "Online · Antigravity" if pref == "online" else ("Smart · Antigravity" if pref == "smart" else "")
+                        self._audit_antigravity_call(model_id, vision, "SUCCESS", len(content.encode("utf-8")))
+                        return content, f"antigravity/{model_id}"
+                except AntigravityQuotaError:
+                    if pref == "online":
+                        raise NoFreeModelError("Antigravity quota reached — switch to Auto, Smart, or Offline.")
+                    self.last_route_mode = "local"
+                    self.last_route_reason = "Quota fallback — Local Qwen"
+                except AntigravityOfflineError:
+                    self._connectivity.mark(False)
+                    if pref == "online":
+                        raise NoFreeModelError("Antigravity unreachable (offline).")
+                    self.last_route_mode = "offline"
+                    self.last_route_reason = "Offline — Local Qwen"
+                except AntigravityError:
+                    if pref == "online":
+                        raise NoFreeModelError("Antigravity error — try again or switch mode.")
+                    self.last_route_mode = "local"
+                    self.last_route_reason = "Fallback — Local Qwen"
+
+            if pref == "online":
+                raise NoFreeModelError("Online mode requires internet and Antigravity CLI.")
+            self.last_route_mode = "offline" if not online else "local"
+            self.last_route_reason = "Offline · Local Qwen" if not online else "Local Qwen fallback"
+            return self._chat_ollama_stream_lines(_strip_images_from_messages(messages), False, on_line=on_line, keep_alive="90s")
+
+        # Fallback for OpenRouter / other providers: emit lines once complete JSON arrives.
+        raw, model_id = self.chat(messages, vision=vision, override_budget=override_budget)
+        for ln in (raw or "").splitlines():
+            if ln.strip():
+                on_line(ln.strip())
+        return raw, model_id
 
     def _audit_antigravity_call(
         self,

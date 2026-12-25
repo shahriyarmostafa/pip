@@ -316,8 +316,18 @@ def _key_input(vk: int, scan: int = 0, flags: int = 0) -> INPUT:
     )
 
 
+_active_takeover_monitor: UserTakeoverMonitor | None = None
+
+
+def _mark_synthetic_move(x: int, y: int) -> None:
+    mon = _active_takeover_monitor
+    if mon is not None:
+        mon.mark_agent_move(x, y)
+
+
 def mouse_move(x: int, y: int) -> None:
     """Move the cursor to physical virtual-desktop coordinates."""
+    _mark_synthetic_move(x, y)
     vx, vy, vw, vh = _virtual_desktop_bounds()
     nx, ny = normalize_virtual_desktop_coords(x, y, vx, vy, vw, vh)
     _send_inputs([_mouse_input(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
@@ -325,6 +335,7 @@ def mouse_move(x: int, y: int) -> None:
 
 def mouse_click(x: int, y: int, button: str = "left", double: bool = False) -> None:
     """Move to (x, y) and click or double-click the specified button."""
+    _mark_synthetic_move(x, y)
     vx, vy, vw, vh = _virtual_desktop_bounds()
     nx, ny = normalize_virtual_desktop_coords(x, y, vx, vy, vw, vh)
     if button == "right":
@@ -344,6 +355,7 @@ def mouse_click(x: int, y: int, button: str = "left", double: bool = False) -> N
 
 def mouse_drag(x: int, y: int, end_x: int, end_y: int, steps: int = 8) -> None:
     """Press left button at (x, y), interpolate smoothly to (end_x, end_y), and release."""
+    _mark_synthetic_move(x, y)
     vx, vy, vw, vh = _virtual_desktop_bounds()
     sx, sy = normalize_virtual_desktop_coords(x, y, vx, vy, vw, vh)
     move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
@@ -357,9 +369,11 @@ def mouse_drag(x: int, y: int, end_x: int, end_y: int, steps: int = 8) -> None:
     for i in range(1, total_steps + 1):
         ix = round(x + (end_x - x) * i / total_steps)
         iy = round(y + (end_y - y) * i / total_steps)
+        _mark_synthetic_move(ix, iy)
         nx, ny = normalize_virtual_desktop_coords(ix, iy, vx, vy, vw, vh)
         _send_inputs([_mouse_input(nx, ny, move_flags)])
         time.sleep(0.01)
+    _mark_synthetic_move(end_x, end_y)
     ex, ey = normalize_virtual_desktop_coords(end_x, end_y, vx, vy, vw, vh)
     _send_inputs([_mouse_input(ex, ey, MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
 
@@ -433,6 +447,139 @@ def is_corner_failsafe(margin: int = 2) -> bool:
     if not user32.GetCursorPos(ctypes.byref(pt)):
         return False
     return 0 <= pt.x <= margin and 0 <= pt.y <= margin
+
+
+class UserTakeoverMonitor:
+    """Detects physical user mouse movement or double-Esc to auto-pause Pip safely."""
+
+    def __init__(
+        self,
+        move_threshold_px: int = 48,
+        target_tolerance_px: int = 40,
+        double_esc_window_s: float = 0.55,
+    ) -> None:
+        self._move_threshold_px = max(10, int(move_threshold_px))
+        self._target_tolerance_px = max(8, int(target_tolerance_px))
+        self._double_esc_window_s = max(0.15, float(double_esc_window_s))
+        self._lock = threading.Lock()
+        self._last_pos: tuple[int, int] | None = None
+        self._agent_target: tuple[int, int] | None = None
+        self._agent_grace_until: float = 0.0
+        self._esc_was_down: bool = False
+        self._last_esc_down_at: float = -10.0
+        self._stop_event: threading.Event | None = None
+        self._thread: threading.Thread | None = None
+
+    def mark_agent_move(
+        self,
+        x: int,
+        y: int,
+        now: float | None = None,
+        grace_s: float = 0.35,
+    ) -> None:
+        """Record a synthetic agent pointer move so it does not trigger user takeover."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._agent_target = (int(x), int(y))
+            self._agent_grace_until = max(self._agent_grace_until, ts + max(0.0, float(grace_s)))
+            self._last_pos = (int(x), int(y))
+
+    def check_cursor_sample(self, pos: tuple[int, int] | None, now: float) -> str | None:
+        """Return a takeover reason when physical cursor moves >= threshold outside agent grace."""
+        if pos is None:
+            return None
+        px, py = int(pos[0]), int(pos[1])
+        with self._lock:
+            if self._last_pos is None:
+                self._last_pos = (px, py)
+                return None
+            prev_x, prev_y = self._last_pos
+            self._last_pos = (px, py)
+            jump_sq = (px - prev_x) ** 2 + (py - prev_y) ** 2
+            if jump_sq < self._move_threshold_px ** 2:
+                return None
+            if now <= self._agent_grace_until:
+                return None
+            if self._agent_target is not None:
+                tx, ty = self._agent_target
+                if (px - tx) ** 2 + (py - ty) ** 2 <= self._target_tolerance_px ** 2:
+                    return None
+        return "User moved mouse"
+
+    def check_esc_edge(self, pressed: bool, now: float) -> str | None:
+        """Return a takeover reason when Esc transitions up->down twice within double_esc_window_s."""
+        with self._lock:
+            was_down = self._esc_was_down
+            self._esc_was_down = bool(pressed)
+            if pressed and not was_down:
+                if (now - self._last_esc_down_at) <= self._double_esc_window_s:
+                    self._last_esc_down_at = -10.0
+                    return "User pressed double-Esc"
+                self._last_esc_down_at = float(now)
+        return None
+
+    def arm(self, callback: Callable[[str], None]) -> None:
+        """Start 25ms daemon polling for mouse takeover and double-Esc on Windows."""
+        global _active_takeover_monitor
+        self.disarm()
+        stop_event = threading.Event()
+        with self._lock:
+            self._last_pos = get_cursor_pos()
+            self._agent_target = None
+            self._agent_grace_until = 0.0
+            self._esc_was_down = False
+            self._last_esc_down_at = -10.0
+            self._stop_event = stop_event
+        _active_takeover_monitor = self
+
+        def _poll() -> None:
+            import sys
+
+            user32 = None
+            if sys.platform == "win32":
+                try:
+                    user32 = ctypes.WinDLL("user32", use_last_error=True)
+                    user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+                    user32.GetAsyncKeyState.restype = ctypes.c_short
+                except Exception:
+                    user32 = None
+            while not stop_event.is_set():
+                now = time.monotonic()
+                reason = self.check_cursor_sample(get_cursor_pos(), now)
+                if reason is None and user32 is not None:
+                    try:
+                        esc_down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+                    except Exception:
+                        esc_down = False
+                    reason = self.check_esc_edge(esc_down, now)
+                if reason is not None:
+                    stop_event.set()
+                    try:
+                        callback(reason)
+                    except Exception:
+                        pass
+                    return
+                stop_event.wait(0.025)
+
+        thread = threading.Thread(target=_poll, name="skydive-takeover-monitor", daemon=True)
+        with self._lock:
+            self._thread = thread
+        thread.start()
+
+    def disarm(self) -> None:
+        """Stop polling cleanly and detach module-level synthetic move hook."""
+        global _active_takeover_monitor
+        with self._lock:
+            stop_event = self._stop_event
+            thread = self._thread
+            self._stop_event = None
+            self._thread = None
+        if _active_takeover_monitor is self:
+            _active_takeover_monitor = None
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
 
 
 class KillSwitch:

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod native_capture;
+
 use std::{io::Write, net::{SocketAddr, TcpStream}, sync::Mutex, thread, time::Duration};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -227,6 +229,7 @@ fn main() {
                 }
             }
             watch_cursor(app.handle().clone());
+            native_capture::start_server();
             Ok(())
         })
         .run(tauri::generate_context!())
