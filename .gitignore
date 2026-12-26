@@ -18,3 +18,5 @@ companion-island/.npm-cache/
 companion-island/src-tauri/target/
 companion-island/src-tauri/gen/
 companion-island/companion-demo.html
+training/export/
+training/*.jsonl
