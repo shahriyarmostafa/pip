@@ -1,9 +1,17 @@
 {
   "productName": "Pip Beta",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "resources": ["sidecar/pip-sidecar.exe"]
+    "resources": ["sidecar/pip-sidecar.exe"],
+    "windows": {
+      "nsis": {
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "installerIcon": "icons/icon.ico",
+        "displayLanguageSelector": false
+      }
+    }
   }
 }
