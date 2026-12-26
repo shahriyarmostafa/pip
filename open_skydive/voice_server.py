@@ -272,18 +272,55 @@ _PC_SPECS_Q_RE = re.compile(
 )
 
 
+_PIP_BRAIN_CATALOG: tuple[dict[str, str], ...] = (
+    {
+        "id": "v1",
+        "ollama_name": "pip-brain-v1",
+        "label": "Pip Brain v1 (1.5B · Starter)",
+        "size_label": "~986 MB",
+        "desc": "Lightweight starter desktop brain.",
+        "filename": "pip-brain-v1-q4_k_m.gguf",
+        "url": "https://github.com/shahriyarmostafa/pip/releases/download/pip-brains/pip-brain-v1-q4_k_m.gguf",
+    },
+    {
+        "id": "v2",
+        "ollama_name": "pip-brain",
+        "label": "Pip Brain v2 (1.5B · Fast)",
+        "size_label": "~986 MB",
+        "desc": "100% desktop benchmark — fastest on laptops & iGPUs.",
+        "filename": "pip-brain-q4_k_m.gguf",
+        "url": "https://github.com/shahriyarmostafa/pip/releases/download/pip-brains/pip-brain-q4_k_m.gguf",
+    },
+    {
+        "id": "v3",
+        "ollama_name": "pip-brain-v3",
+        "label": "Pip Brain v3 (3B · Smartest SFT+DPO)",
+        "size_label": "~1.93 GB",
+        "desc": "Best reasoning, memory & PC-spec awareness (ideal for GPUs).",
+        "filename": "pip-brain-v3-q4_k_m.gguf",
+        "url": "https://github.com/shahriyarmostafa/pip/releases/download/pip-brains/pip-brain-v3-q4_k_m.gguf",
+    },
+)
+
+
+def _find_ollama_exe() -> str | None:
+    if sys.platform != "win32":
+        return shutil.which("ollama")
+    cands = [
+        shutil.which("ollama"),
+        r"D:\ollama\ollama.exe",
+        str(Path(os.environ.get("LOCALAPPDATA") or "") / "Programs" / "Ollama" / "ollama.exe"),
+    ]
+    return next((c for c in cands if c and Path(c).is_file()), None)
+
+
 def _ensure_ollama_running(base_url: str) -> bool:
     """Return True if Ollama responds on base_url; attempt hidden auto-start if installed."""
     if list_ollama_models(base_url, timeout=0.6):
         return True
     if sys.platform != "win32":
         return False
-    cands = [
-        shutil.which("ollama"),
-        r"D:\ollama\ollama.exe",
-        str(Path(os.environ.get("LOCALAPPDATA") or "") / "Programs" / "Ollama" / "ollama.exe"),
-    ]
-    exe = next((c for c in cands if c and Path(c).is_file()), None)
+    exe = _find_ollama_exe()
     if not exe:
         return False
     try:
@@ -1948,6 +1985,13 @@ class AgentBridgeRuntime:
         self._queue_cancel = threading.Event()
         self._timings: deque[dict[str, Any]] = deque(maxlen=20)
         self._chat_history: deque[tuple[str, str]] = deque(maxlen=8)
+        self._brain_dl: dict[str, Any] = {
+            "active": False,
+            "id": "",
+            "stage": "idle",
+            "percent": 0,
+            "error": "",
+        }
         self._http: Any = None
         if app_container is not None:
             self._sync_initial_route(app_container)
@@ -2011,6 +2055,137 @@ class AgentBridgeRuntime:
             "models": models,
             "ollama_running": bool(models),
         }
+
+    def list_pip_brains(self) -> dict[str, Any]:
+        app = self._ensure_app()
+        cfg = getattr(app, "config", None)
+        base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
+        active_name = str(getattr(cfg, "ollama_model", "") or "").strip().lower()
+        installed_models = list_ollama_models(base)
+        inst_low = {m.lower() for m in installed_models}
+        items: list[dict[str, Any]] = []
+        for entry in _PIP_BRAIN_CATALOG:
+            oname = entry["ollama_name"].lower()
+            is_inst = oname in inst_low or f"{oname}:latest" in inst_low
+            is_act = active_name == oname or active_name == f"{oname}:latest"
+            items.append(
+                {
+                    "id": entry["id"],
+                    "ollama_name": entry["ollama_name"],
+                    "label": entry["label"],
+                    "size_label": entry["size_label"],
+                    "desc": entry["desc"],
+                    "installed": is_inst,
+                    "active": is_act,
+                }
+            )
+        with self._lock:
+            dl = dict(self._brain_dl)
+        return {"ok": True, "brains": items, "download": dl}
+
+    def install_pip_brain(self, brain_id: str) -> dict[str, Any]:
+        clean_id = (brain_id or "").strip().lower()
+        entry = next((b for b in _PIP_BRAIN_CATALOG if b["id"] == clean_id), None)
+        if entry is None:
+            return {"ok": False, "error": f"Unknown Pip Brain version: {brain_id!r}"}
+        with self._lock:
+            if self._brain_dl.get("active"):
+                return {"ok": False, "error": "Another Pip Brain download is already running."}
+            self._brain_dl = {
+                "active": True,
+                "id": clean_id,
+                "stage": "downloading",
+                "percent": 0,
+                "error": "",
+            }
+
+        def _worker() -> None:
+            dest_dir = get_user_data_dir() / "brains"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            gguf_path = dest_dir / entry["filename"]
+            tmp_path = dest_dir / (entry["filename"] + ".part")
+            modelfile_path = dest_dir / f"Modelfile.{clean_id}"
+            try:
+                if httpx is None:
+                    raise RuntimeError("HTTP client (httpx) is unavailable.")
+                with httpx.stream("GET", entry["url"], follow_redirects=True, timeout=60.0) as resp:
+                    if resp.status_code == 404:
+                        raise RuntimeError("Release asset not uploaded yet (tag: pip-brains).")
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    got = 0
+                    with tmp_path.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            got += len(chunk)
+                            if total > 0:
+                                pct = min(90, int(round((got / total) * 90.0)))
+                                with self._lock:
+                                    self._brain_dl["percent"] = pct
+                tmp_path.replace(gguf_path)
+
+                with self._lock:
+                    self._brain_dl["stage"] = "installing"
+                    self._brain_dl["percent"] = 95
+
+                modelfile_path.write_text(
+                    f"FROM {gguf_path.as_posix()}\n"
+                    "PARAMETER temperature 0.1\n"
+                    "PARAMETER num_ctx 1024\n"
+                    "PARAMETER repeat_penalty 1.1\n"
+                    "PARAMETER stop <|im_end|>\n",
+                    encoding="utf-8",
+                )
+                app = self._ensure_app()
+                cfg = getattr(app, "config", None)
+                base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
+                _ensure_ollama_running(base)
+                ollama_exe = _find_ollama_exe()
+                if not ollama_exe:
+                    raise RuntimeError("Ollama is not installed — install Ollama from ollama.com first.")
+                kwargs: dict[str, Any] = {"check": False}
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = 0x08000000
+                proc = subprocess.run(
+                    [ollama_exe, "create", entry["ollama_name"], "-f", str(modelfile_path)],
+                    cwd=str(dest_dir),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    **kwargs,
+                )
+                if proc.returncode != 0:
+                    err_txt = (proc.stderr or "").strip()[:180]
+                    raise RuntimeError(f"ollama create failed: {err_txt or proc.returncode}")
+
+                self.set_local_model(entry["ollama_name"])
+                with self._lock:
+                    self._brain_dl = {
+                        "active": False,
+                        "id": clean_id,
+                        "stage": "done",
+                        "percent": 100,
+                        "error": "",
+                    }
+            except Exception as exc:
+                try:
+                    if tmp_path.is_file():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                with self._lock:
+                    self._brain_dl = {
+                        "active": False,
+                        "id": clean_id,
+                        "stage": "error",
+                        "percent": 0,
+                        "error": str(exc)[:220],
+                    }
+
+        threading.Thread(target=_worker, name=f"pip-brain-dl-{clean_id}", daemon=True).start()
+        return {"ok": True, "id": clean_id, "stage": "downloading"}
 
     def set_local_model(self, model_name: str) -> dict[str, Any]:
         clean = (model_name or "").strip()
@@ -4506,6 +4681,8 @@ def make_handler(
                 self._send_json(200, {"speaking": runtime.tts.speaking})
             elif self.path.startswith("/models"):
                 self._send_json(200, bridge.list_local_models())
+            elif self.path.startswith("/brains"):
+                self._send_json(200, bridge.list_pip_brains())
             elif self.path.startswith("/agent/status"):
                 self._send_json(200, bridge.status())
             elif self.path.startswith("/timings"):
@@ -4580,6 +4757,10 @@ def make_handler(
                 self._send_json(200, bridge.confirm(bool(body.get("allow", False))))
             elif self.path.startswith("/agent/resume"):
                 self._send_json(200, bridge.resume())
+            elif self.path.startswith("/brains/install"):
+                body = self._read_json()
+                res = bridge.install_pip_brain(str(body.get("id") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
             elif self.path.startswith("/model"):
                 body = self._read_json()
                 res = bridge.set_local_model(str(body.get("model") or ""))

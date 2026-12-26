@@ -1265,3 +1265,28 @@ def test_voice_runtime_speech_abort_clears_hearing_and_partial() -> None:
     assert st["hearing"] is False
     assert st["partial"] == ""
 
+
+def test_list_and_validate_pip_brains(tmp_path: Path) -> None:
+    from open_skydive.voice_server import AgentBridgeRuntime
+
+    cfg = AppConfig(llm_provider="ollama", routing_mode="offline", ollama_model="pip-brain-v3")
+    fake_app = SimpleNamespace(
+        config=cfg,
+        state_dir=tmp_path,
+        shield=None,
+        driver=_RecordingDriver(),
+        agent=MagicMock(),
+    )
+    bridge = AgentBridgeRuntime(app_container=fake_app)
+    with patch("open_skydive.voice_server.list_ollama_models", return_value=["pip-brain-v3:latest", "pip-brain:latest"]):
+        res = bridge.list_pip_brains()
+    assert res["ok"] is True
+    by_id = {b["id"]: b for b in res["brains"]}
+    assert set(by_id.keys()) == {"v1", "v2", "v3"}
+    assert by_id["v1"]["installed"] is False and by_id["v1"]["active"] is False
+    assert by_id["v2"]["installed"] is True and by_id["v2"]["active"] is False
+    assert by_id["v3"]["installed"] is True and by_id["v3"]["active"] is True
+
+    bad = bridge.install_pip_brain("v99")
+    assert bad["ok"] is False
+

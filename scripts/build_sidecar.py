@@ -45,6 +45,10 @@ def main() -> None:
     ]
     if importlib.util.find_spec("onnx_asr") is not None:
         cmd.extend(["--collect-all", "onnx_asr"])
+    if importlib.util.find_spec("onnxruntime") is not None:
+        cmd.extend(["--collect-all", "onnxruntime"])
+    if importlib.util.find_spec("huggingface_hub") is not None:
+        cmd.extend(["--hidden-import", "huggingface_hub"])
     if importlib.util.find_spec("sounddevice") is not None:
         cmd.extend(["--collect-all", "sounddevice"])
     cmd.append(str(ROOT / "open_skydive" / "voice_server.py"))

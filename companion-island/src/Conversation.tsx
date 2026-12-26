@@ -191,6 +191,23 @@ function SettingsView({
   const [localModels, setLocalModels] = useState<string[]>([]);
   const [activeLocal, setActiveLocal] = useState('');
   const [modelsLoading, setModelsLoading] = useState(false);
+  const [brains, setBrains] = useState<Array<{
+    id: string; ollama_name: string; label: string; size_label: string; desc: string;
+    installed: boolean; active: boolean;
+  }>>([]);
+  const [brainDl, setBrainDl] = useState<{ active: boolean; id: string; stage: string; percent: number; error: string }>({
+    active: false, id: '', stage: 'idle', percent: 0, error: '',
+  });
+
+  const refreshBrains = () => {
+    fetch(`${SIDE_CAR_URL}/brains`, { signal: AbortSignal.timeout(2500) })
+      .then(r => r.json())
+      .then((d: { brains?: typeof brains; download?: typeof brainDl }) => {
+        if (Array.isArray(d.brains)) setBrains(d.brains);
+        if (d.download) setBrainDl(d.download);
+      })
+      .catch(() => {});
+  };
 
   const refreshModels = () => {
     setModelsLoading(true);
@@ -202,11 +219,36 @@ function SettingsView({
       })
       .catch(() => {})
       .finally(() => setModelsLoading(false));
+    refreshBrains();
   };
 
   useEffect(() => {
     if (s.backend === 'skydive') refreshModels();
   }, [s.backend]);
+
+  useEffect(() => {
+    if (s.backend !== 'skydive' || !brainDl.active) return;
+    const id = window.setInterval(() => {
+      refreshBrains();
+      refreshModels();
+    }, 1000);
+    return () => clearInterval(id);
+  }, [s.backend, brainDl.active]);
+
+  const installBrain = (brainId: string) => {
+    setBrainDl({ active: true, id: brainId, stage: 'downloading', percent: 0, error: '' });
+    fetch(`${SIDE_CAR_URL}/brains/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: brainId }),
+    })
+      .then(r => r.json())
+      .then((res: { ok?: boolean; error?: string }) => {
+        if (!res.ok) setBrainDl({ active: false, id: brainId, stage: 'error', percent: 0, error: res.error || 'Download failed' });
+        else refreshBrains();
+      })
+      .catch(() => setBrainDl({ active: false, id: brainId, stage: 'error', percent: 0, error: 'Sidecar unreachable' }));
+  };
 
   const pickLocalModel = (nextModel: string) => {
     setActiveLocal(nextModel);
@@ -215,7 +257,9 @@ function SettingsView({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: nextModel }),
-    }).catch(() => {});
+    })
+      .then(() => refreshBrains())
+      .catch(() => {});
   };
 
   const activePref: 'auto' | 'smart' | 'online' | 'offline' =
@@ -319,6 +363,63 @@ function SettingsView({
               <small className="hint">Start Ollama &amp; pull a model (e.g. <code>ollama pull qwen2.5:3b</code>), then reopen Settings.</small>
             )}
           </>
+        )}
+        {s.backend === 'skydive' && brains.length > 0 && (
+          <div className="seg-group" style={{ marginTop: 6 }}>
+            <div className="seg-head">
+              <span>Optional Pip Brains</span>
+              <small>v1 / v2 / v3</small>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {brains.map(b => {
+                const isDl = brainDl.active && brainDl.id === b.id;
+                const isErr = !brainDl.active && brainDl.stage === 'error' && brainDl.id === b.id;
+                return (
+                  <div
+                    key={b.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '6px 8px',
+                      borderRadius: 8,
+                      background: 'var(--raised)',
+                      border: '1px solid var(--line)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>
+                        {b.label} <span style={{ color: 'var(--dim)', fontWeight: 400 }}>· {b.size_label}</span>
+                      </div>
+                      <div style={{ fontSize: 11, color: isErr ? '#f87171' : 'var(--dim)' }}>
+                        {isDl
+                          ? (brainDl.stage === 'installing' ? 'Installing in Ollama…' : `Downloading ${brainDl.percent}%…`)
+                          : isErr
+                            ? brainDl.error
+                            : b.desc}
+                      </div>
+                    </div>
+                    {b.installed ? (
+                      b.active
+                        ? <span style={{ fontSize: 11, color: 'var(--accent)', fontWeight: 600 }}>Active</span>
+                        : <button type="button" onClick={() => pickLocalModel(b.ollama_name)} style={{ fontSize: 11, padding: '3px 8px' }}>Use</button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={brainDl.active}
+                        onClick={() => installBrain(b.id)}
+                        style={{ fontSize: 11, padding: '3px 8px', whiteSpace: 'nowrap' }}
+                      >
+                        {isDl ? `${brainDl.percent}%` : 'Download'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <small className="hint">Optional — skip if you prefer your own Ollama model.</small>
+          </div>
         )}
       </>}
       <p className="hint">Ctrl or ⌘ + Shift + Space opens the panel. Ctrl or ⌘ + Shift + M starts listening.</p>

@@ -153,7 +153,10 @@ def load_config(base_dir: Path | None = None) -> AppConfig:
 
     merged: dict[str, Any] = {}
     merged.update(_read_json_dict(default_path))
-    merged.update(_read_json_dict(root / "config.json"))
+    user_cfg = _read_json_dict(root / "config.json")
+    merged.update(user_cfg)
+    if getattr(sys, "frozen", False) and "llm_provider" not in user_cfg:
+        merged["llm_provider"] = "ollama"
 
     valid_keys = {f.name for f in fields(AppConfig)}
     filtered = {k: v for k, v in merged.items() if k in valid_keys}
