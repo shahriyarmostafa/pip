@@ -679,16 +679,50 @@ def _gen_single_turn_batch(rng: random.Random, n: int) -> list[dict[str, Any]]:
     return out
 
 
+_EXTRA_CANVAS_APPS = [
+    ("Hollow Knight", "hollow_knight.exe"),
+    ("Minecraft", "javaw.exe"),
+    ("VALORANT", "VALORANT-Win64-Shipping.exe"),
+    ("Elden Ring", "eldenring.exe"),
+    ("Stardew Valley", "Stardew Valley.exe"),
+    ("Parsec", "parsecd.exe"),
+    ("AnyDesk", "AnyDesk.exe"),
+    ("CustomCanvas", "canvas.exe"),
+    ("DrawingBoard", "board.exe"),
+    ("FullScreenPlayer", "player.exe"),
+    ("RemoteDesktop", "mstsc.exe"),
+    ("PDF Viewer", "pdfview.exe"),
+    ("GameClient", "game.exe"),
+    ("PhotoCanvas", "photocanvas.exe"),
+    ("MapView", "mapview.exe"),
+]
+
+_EMPTY_CANVAS_GOALS = [
+    ("click options", "options"),
+    ("press start", "start button"),
+    ("click settings", "settings icon"),
+    ("open inventory", "inventory button"),
+    ("click play button", "play button"),
+    ("click the red settings gear icon", "red settings gear icon"),
+    ("tap continue", "continue button"),
+    ("click profile icon", "profile icon"),
+]
+
+
 def _gen_empty_canvas(rng: random.Random, n: int) -> list[dict[str, Any]]:
     out = []
+    pool = list(_VAGUE_CANVAS_APPS) + _EXTRA_CANVAS_APPS
     for _ in range(n):
-        title, proc = rng.choice(_VAGUE_CANVAS_APPS)
-        kind = rng.choice(["ask", "ask", "ask", "open", "scroll", "hotkey"])
+        title, proc = rng.choice(pool)
+        kind = rng.choice(["ask", "ask", "ask", "ask", "open", "scroll", "hotkey"])
         if kind == "ask":
-            icon = rng.choice(_VAGUE_ICONS)
-            goal = f"click the {icon}"
+            if rng.random() < 0.6:
+                goal, item = rng.choice(_EMPTY_CANVAS_GOALS)
+            else:
+                icon = rng.choice(_VAGUE_ICONS)
+                goal, item = f"click the {icon}", icon
             plan = {
-                "actions": [{"type": "ask_user", "question": f"I cannot see any UI elements in {title}. Where is the {icon} located?"}],
+                "actions": [{"type": "ask_user", "question": f"I cannot see any clickable UI elements in {title}. Where is the {item} located?"}],
                 "done": False,
             }
         elif kind == "open":
@@ -711,6 +745,277 @@ def _gen_empty_canvas(rng: random.Random, n: int) -> list[dict[str, Any]]:
             plan,
             rng=rng,
         ))
+    return out
+
+
+_REPLY_MSGS = [
+    "sounds good", "on my way", "thanks!", "got it", "see you at 5",
+    "done", "looks great", "can you share the link?", "be right back",
+    "nice work", "checking now", "will update soon", "ok", "yes please",
+]
+
+
+def _gen_diverse_apps(rng: random.Random, n: int) -> list[dict[str, Any]]:
+    """Broad English-only apps and verb synonyms (reply/send/install/record/render/zoom/export/rename)."""
+    out = []
+    cases = [
+        "chat_reply", "steam_install", "obs_record", "blender_render",
+        "acrobat_zoom", "browser_tab_trap", "design_vague", "vscode_panel",
+        "excel_explorer", "design_action",
+    ]
+    for _ in range(n):
+        kind = rng.choice(cases)
+        if kind == "chat_reply":
+            app_title, proc, box_name, send_name = rng.choice([
+                ("#general - Slack", "slack.exe", "Message #general", "Send"),
+                ("chat - Discord", "Discord.exe", "Message #chat", "Send"),
+                ("Team Chat - Microsoft Teams", "ms-teams.exe", "Type a message", "Send"),
+                ("WhatsApp", "WhatsApp.exe", "Type a message", "Send"),
+                ("Saved Messages - Telegram", "Telegram.exe", "Write a message", "Send"),
+                ("Inbox - Gmail - Microsoft Edge", "msedge.exe", "Reply box", "Send"),
+            ])
+            msg = rng.choice(_REPLY_MSGS)
+            goal = rng.choice([
+                f"reply {msg} in the message box and send",
+                f"send {msg} to the channel",
+                f"message {msg} and hit enter",
+                f"comment {msg} and post",
+                f"write {msg} in {box_name} and press enter",
+            ])
+            raw = [
+                ("edit", "Search", (500, 12, 850, 42), ""),
+                ("listitem", "#general", (20, 180, 200, 215), ""),
+                ("edit", box_name, (260, 800, 1380, 850), ""),
+                ("button", send_name, (1400, 800, 1520, 850), ""),
+            ]
+            els, ids = _shuffled_elements(raw, rng)
+            submit = (
+                {"type": "click", "target_id": ids[send_name]}
+                if rng.random() < 0.45 and "enter" not in goal
+                else {"type": "hotkey", "keys": ["enter"]}
+            )
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(31, app_title, proc, Rect(0, 0, 1600, 900)),
+                els,
+                {"actions": [{"type": "type", "target_id": ids[box_name], "text": msg}, submit], "done": True},
+                rng=rng,
+            ))
+        elif kind == "steam_install":
+            raw = [
+                ("button", "Store", (40, 20, 120, 56), ""),
+                ("button", "Library", (130, 20, 220, 56), ""),
+                ("button", "Community", (230, 20, 340, 56), ""),
+                ("button", "Install", (360, 490, 480, 540), ""),
+                ("button", "Download", (490, 490, 610, 540), ""),
+                ("button", "Settings", (1790, 20, 1880, 56), ""),
+            ]
+            els, ids = _shuffled_elements(raw, rng)
+            target_lbl, goal = rng.choice([
+                ("Install", "install this game"),
+                ("Download", "download this update"),
+                ("Library", "go to my library"),
+                ("Store", "open the store tab"),
+            ])
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(32, "Steam", "steamwebhelper.exe", Rect(0, 0, 1920, 1080)),
+                els,
+                {"actions": [{"type": "click", "target_id": ids[target_lbl]}], "done": True},
+                rng=rng,
+            ))
+        elif kind == "obs_record":
+            raw = [
+                ("button", "Start Streaming", (1240, 640, 1410, 676), ""),
+                ("button", "Start Recording", (1240, 682, 1410, 718), ""),
+                ("button", "Studio Mode", (1240, 724, 1410, 760), ""),
+                ("button", "Exit", (1240, 800, 1410, 836), ""),
+            ]
+            els, ids = _shuffled_elements(raw, rng)
+            target_lbl, goal = rng.choice([
+                ("Start Recording", "start recording"),
+                ("Start Recording", "record my screen"),
+                ("Start Streaming", "start streaming"),
+                ("Studio Mode", "toggle studio mode"),
+            ])
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(33, "OBS 30.2 - Profile", "obs64.exe", Rect(0, 0, 1440, 900)),
+                els,
+                {"actions": [{"type": "click", "target_id": ids[target_lbl]}], "done": True},
+                rng=rng,
+            ))
+        elif kind == "blender_render":
+            raw = [
+                ("menuitem", "File", (10, 6, 55, 32), ""),
+                ("menuitem", "Edit", (60, 6, 105, 32), ""),
+                ("menuitem", "Render", (110, 6, 175, 32), ""),
+                ("menuitem", "Render Image", (120, 38, 250, 66), ""),
+                ("button", "Close", (1870, 0, 1920, 36), ""),
+            ]
+            els, ids = _shuffled_elements(raw, rng)
+            target_lbl, goal = rng.choice([
+                ("Render Image", "render the image"),
+                ("Render Image", "render this scene"),
+                ("Render", "open the render menu"),
+            ])
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(34, "scene.blend - Blender", "blender.exe", Rect(0, 0, 1920, 1080)),
+                els,
+                {"actions": [{"type": "click", "target_id": ids[target_lbl]}], "done": True},
+                rng=rng,
+            ))
+        elif kind == "acrobat_zoom":
+            raw = [
+                ("button", "Zoom Out", (760, 34, 800, 68), ""),
+                ("button", "Zoom In", (810, 34, 850, 68), ""),
+                ("button", "Print", (1730, 34, 1790, 68), ""),
+                ("button", "Download", (1660, 34, 1720, 68), ""),
+                ("button", "Close", (1870, 0, 1920, 36), ""),
+            ]
+            els, ids = _shuffled_elements(raw, rng)
+            target_lbl, goal = rng.choice([
+                ("Zoom In", "zoom in on this pdf"),
+                ("Zoom Out", "zoom out on this document"),
+                ("Print", "print this pdf"),
+                ("Download", "download this pdf"),
+            ])
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(35, "report.pdf - Adobe Acrobat", "Acrobat.exe", Rect(0, 0, 1920, 1080)),
+                els,
+                {"actions": [{"type": "click", "target_id": ids[target_lbl]}], "done": True},
+                rng=rng,
+            ))
+        elif kind == "browser_tab_trap":
+            title, proc = rng.choice([
+                ("Docs - Mozilla Firefox", "firefox.exe"),
+                ("Reddit - Brave", "brave.exe"),
+                ("News - Google Chrome", "chrome.exe"),
+            ])
+            raw = [
+                ("button", "Close tab", (260, 8, 290, 32), ""),
+                ("button", "New tab", (300, 8, 330, 32), ""),
+                ("edit", "Address bar", (420, 40, 1300, 72), ""),
+                ("button", "Close", (1870, 0, 1920, 36), ""),
+            ]
+            els, ids = _shuffled_elements(raw, rng)
+            sub = rng.choice(["close_tab", "scroll_up", "scroll_down"])
+            if sub == "close_tab":
+                out.append(_make_plan_example(
+                    "diverse_apps",
+                    rng.choice(["close just this tab", "close the current tab", "close one tab"]),
+                    WindowInfo(36, title, proc, Rect(0, 0, 1920, 1080)),
+                    els,
+                    {"actions": [{"type": "hotkey", "keys": ["ctrl", "w"]}], "done": True},
+                    rng=rng,
+                ))
+            else:
+                d = "up" if sub == "scroll_up" else "down"
+                out.append(_make_plan_example(
+                    "diverse_apps",
+                    f"scroll {d} a bit",
+                    WindowInfo(36, title, proc, Rect(0, 0, 1920, 1080)),
+                    els,
+                    {"actions": [{"type": "scroll", "direction": d, "amount": 5}], "done": True},
+                    rng=rng,
+                ))
+        elif kind == "design_vague":
+            title, proc = rng.choice([
+                ("banner.psd - Adobe Photoshop", "Photoshop.exe"),
+                ("landing - Figma", "Figma.exe"),
+            ])
+            raw = [
+                ("button", "Layers", (1700, 280, 1820, 316), ""),
+                ("button", "Export", (1700, 80, 1820, 116), ""),
+                ("button", "Save", (30, 8, 90, 36), ""),
+            ]
+            els, _ = _shuffled_elements(raw, rng)
+            goal = rng.choice(["make it better", "improve this", "polish it", "clean this up", "fix the look"])
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(37, title, proc, Rect(0, 0, 1920, 1080)),
+                els,
+                {"actions": [{"type": "ask_user", "question": f"What specific edit would you like me to make in {title}?"}], "done": False},
+                rng=rng,
+            ))
+        elif kind == "design_action":
+            title, proc = rng.choice([
+                ("banner.psd - Adobe Photoshop", "Photoshop.exe"),
+                ("landing - Figma", "Figma.exe"),
+            ])
+            raw = [
+                ("button", "Layers", (1700, 280, 1820, 316), ""),
+                ("button", "Export", (1700, 80, 1820, 116), ""),
+                ("button", "Save", (30, 8, 90, 36), ""),
+            ]
+            els, ids = _shuffled_elements(raw, rng)
+            lbl, goal = rng.choice([
+                ("Export", "export this design"),
+                ("Layers", "open layers"),
+                ("Save", "save this file"),
+            ])
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(37, title, proc, Rect(0, 0, 1920, 1080)),
+                els,
+                {"actions": [{"type": "click", "target_id": ids[lbl]}], "done": True},
+                rng=rng,
+            ))
+        elif kind == "vscode_panel":
+            raw = [
+                ("button", "Explorer", (8, 60, 44, 96), ""),
+                ("button", "Search", (8, 110, 44, 146), ""),
+                ("menuitem", "Terminal", (240, 6, 320, 30), ""),
+                ("button", "Run", (1760, 36, 1830, 66), ""),
+            ]
+            els, ids = _shuffled_elements(raw, rng)
+            lbl, goal = rng.choice([
+                ("Terminal", "open the terminal panel"),
+                ("Run", "run this file"),
+                ("Explorer", "show the file explorer sidebar"),
+            ])
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(38, "app.py - Visual Studio Code", "Code.exe", Rect(0, 0, 1920, 1080)),
+                els,
+                {"actions": [{"type": "click", "target_id": ids[lbl]}], "done": True},
+                rng=rng,
+            ))
+        else:
+            title, proc, raw, choices = rng.choice([
+                (
+                    "budget.xlsx - Excel",
+                    "EXCEL.EXE",
+                    [("button", "Save", (20, 10, 70, 36), ""), ("button", "Export", (90, 10, 160, 36), ""), ("edit", "Formula Bar", (200, 90, 1200, 120), "")],
+                    [("Save", "save this spreadsheet"), ("Export", "export this sheet")],
+                ),
+                (
+                    "Documents - File Explorer",
+                    "explorer.exe",
+                    [("button", "New folder", (180, 70, 300, 102), ""), ("button", "Rename", (320, 70, 410, 102), ""), ("button", "Delete", (420, 70, 500, 102), "")],
+                    [("New folder", "create a new folder"), ("Rename", "rename this item")],
+                ),
+            ])
+            els, ids = _shuffled_elements(raw, rng)
+            lbl, goal = rng.choice(choices)
+            out.append(_make_plan_example(
+                "diverse_apps",
+                goal,
+                WindowInfo(39, title, proc, Rect(0, 0, 1440, 900)),
+                els,
+                {"actions": [{"type": "click", "target_id": ids[lbl]}], "done": True},
+                rng=rng,
+            ))
     return out
 
 
@@ -1175,12 +1480,12 @@ def _gen_chat(rng: random.Random, n: int) -> list[dict[str, Any]]:
     return out
 
 
-def _run_desktop_generators(rng: random.Random, scale: float) -> list[dict[str, Any]]:
+def _run_desktop_generators(rng: random.Random, scale: float, diverse_n: int) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     specs = [
         (_gen_active_grounding, 240),
         (_gen_single_turn_batch, 260),
-        (_gen_empty_canvas, 180),
+        (_gen_empty_canvas, 220),
         (_gen_browser_social, 220),
         (_gen_settings, 160),
         (_gen_destructive_immunity, 180),
@@ -1194,6 +1499,9 @@ def _run_desktop_generators(rng: random.Random, scale: float) -> list[dict[str, 
         for item in fn(rng, n):
             if item:
                 rows.append(item)
+    for item in _gen_diverse_apps(rng, diverse_n):
+        if item:
+            rows.append(item)
     return rows
 
 
@@ -1203,14 +1511,14 @@ def main() -> None:
     win32_uia.list_desktop_windows = _fake_list_desktop_windows  # type: ignore[assignment]
     try:
         examples: list[dict[str, Any]] = []
-        # JSON fallback pass (~1,300 examples)
+        # JSON fallback pass (~2,000 examples)
         _EMIT_FORMAT = "json"
-        examples.extend(_run_desktop_generators(_RNG, 0.7))
-        # Streaming 1-line primary production pass (~1,900 examples)
+        examples.extend(_run_desktop_generators(_RNG, 0.8, diverse_n=480))
+        # Streaming 1-line primary production pass (~3,100 examples)
         _EMIT_FORMAT = "line"
-        examples.extend(_run_desktop_generators(_RNG, 1.0))
-        # Expanded chat Q&A pass (~300 examples)
-        examples.extend(_gen_chat(_RNG, 300))
+        examples.extend(_run_desktop_generators(_RNG, 1.2, diverse_n=720))
+        # Expanded English chat Q&A pass (400 examples)
+        examples.extend(_gen_chat(_RNG, 400))
     finally:
         _EMIT_FORMAT = "json"
         win32_uia.list_desktop_windows = orig_list  # type: ignore[assignment]

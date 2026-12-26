@@ -1888,6 +1888,18 @@ class AgentBridgeRuntime:
             self._ws_hub.broadcast({"type": "guide_mode", "enabled": flag})
         return {"ok": True, "guide_mode": flag}
 
+    def _local_label(self, app: Any = None) -> str:
+        target = app if app is not None else self._app
+        cfg = getattr(target, "config", None) if target is not None else None
+        model = str(getattr(cfg, "ollama_model", "") or "").lower()
+        return "pip-brain" if "pip-brain" in model else "Local Qwen"
+
+    def _local_short_label(self, app: Any = None) -> str:
+        target = app if app is not None else self._app
+        cfg = getattr(target, "config", None) if target is not None else None
+        model = str(getattr(cfg, "ollama_model", "") or "").lower()
+        return "pip-brain" if "pip-brain" in model else "Qwen"
+
     def _sync_initial_route(self, app: Any) -> None:
         cfg = getattr(app, "config", None)
         pref = str(getattr(cfg, "routing_mode", "auto") or "auto").strip().lower()
@@ -1904,16 +1916,18 @@ class AgentBridgeRuntime:
                 online = bool(conn.is_online())
             except Exception:
                 online = True
+        local_lbl = self._local_label(app)
+        local_short = self._local_short_label(app)
         with self._cond:
             self._routing_pref = pref
             self._pip_profile = pip_prof
             self._guide_mode = bool(getattr(cfg, "guide_mode", False))
             if pref == "offline":
                 self._route_mode = "offline"
-                self._route_note = "Offline · Local Qwen"
+                self._route_note = f"Offline · {local_lbl}"
             elif pref == "local":
                 self._route_mode = "local"
-                self._route_note = "Local Qwen mode"
+                self._route_note = f"{local_lbl} mode"
             elif pref == "online":
                 if online and self._agy_available(app):
                     self._route_mode = "antigravity"
@@ -1924,7 +1938,7 @@ class AgentBridgeRuntime:
             elif pref == "smart":
                 if online and self._agy_available(app):
                     self._route_mode = "antigravity"
-                    self._route_note = "Smart · Qwen + Helium"
+                    self._route_note = f"Smart · {local_short} + Helium"
                 else:
                     self._route_mode = "offline"
                     self._route_note = "Smart · Offline"
@@ -1934,7 +1948,7 @@ class AgentBridgeRuntime:
                     self._route_note = ""
                 else:
                     self._route_mode = "offline"
-                    self._route_note = "Auto · Offline (Local Qwen)"
+                    self._route_note = f"Auto · Offline ({local_lbl})"
             else:
                 self._route_mode = "local"
                 self._route_note = ""
@@ -2027,7 +2041,7 @@ class AgentBridgeRuntime:
                 next_mode, note = "antigravity", ""
             elif not online:
                 threading.Thread(target=self.prewarm_local_qwen, args=("10m",), name="ollama-prewarm", daemon=True).start()
-                next_mode, note = "offline", "Auto · Offline (Local Qwen)"
+                next_mode, note = "offline", f"Auto · Offline ({self._local_label(app)})"
             else:
                 next_mode, note = "local", "Antigravity CLI unavailable — using local Qwen" if provider == "antigravity" else ""
         elif pref == "online":
@@ -2053,15 +2067,15 @@ class AgentBridgeRuntime:
             if online and self._agy_available(app):
                 if agy is not None and hasattr(agy, "prewarm"):
                     threading.Thread(target=agy.prewarm, name="agy-prewarm", daemon=True).start()
-                next_mode, note = "antigravity", "Smart · Qwen + Helium"
+                next_mode, note = "antigravity", f"Smart · {self._local_short_label(app)} + Helium"
             else:
                 next_mode, note = "offline", "Smart · Offline"
         elif pref == "local":
             threading.Thread(target=self.prewarm_local_qwen, args=("10m",), name="ollama-prewarm", daemon=True).start()
-            next_mode, note = "local", "Local Qwen mode"
+            next_mode, note = "local", f"{self._local_label(app)} mode"
         else:
             threading.Thread(target=self.prewarm_local_qwen, args=("10m",), name="ollama-prewarm", daemon=True).start()
-            next_mode, note = "offline", "Offline · Local Qwen"
+            next_mode, note = "offline", f"Offline · {self._local_label(app)}"
         with self._cond:
             self._routing_pref = pref
             self._route_mode = next_mode
@@ -2231,7 +2245,7 @@ class AgentBridgeRuntime:
                 provider = str(getattr(getattr(self._app, "config", None), "llm_provider", "") or "").strip().lower()
                 if not online and self._route_mode == "antigravity":
                     self._route_mode = "offline"
-                    self._route_note = "Auto · Offline (Local Qwen)"
+                    self._route_note = f"Auto · Offline ({self._local_label()})"
                     self._bump_locked()
                 elif (
                     online
@@ -3381,25 +3395,26 @@ class AgentBridgeRuntime:
         if web_context:
             sys_prompt += " Use ONLY [Web results] snippets and cite source briefly."
 
+        local_lbl = self._local_label()
         if pref == "offline":
             keep_alive = "30m"
-            active_mode, active_note = "offline", "Offline · Local Qwen"
+            active_mode, active_note = "offline", f"Offline · {local_lbl}"
         elif pref == "local":
             keep_alive = "30m"
-            active_mode, active_note = "local", "Local Qwen mode"
+            active_mode, active_note = "local", f"{local_lbl} mode"
         elif pref == "smart":
             if not net_online:
                 keep_alive = "30m"
-                active_mode, active_note = "offline", "Smart · Offline (Local Qwen)"
+                active_mode, active_note = "offline", f"Smart · Offline ({local_lbl})"
             elif fallback_mode is not None:
                 keep_alive = "90s"
                 active_mode, active_note = fallback_mode, fallback_note
             else:
                 keep_alive = "30m"
-                active_mode, active_note = "local", "Smart · Local Qwen"
+                active_mode, active_note = "local", f"Smart · {local_lbl}"
         elif pref == "auto" and not net_online:
             keep_alive = "2m"
-            active_mode, active_note = "offline", "Auto · Offline (Local Qwen)"
+            active_mode, active_note = "offline", f"Auto · Offline ({local_lbl})"
         elif provider == "antigravity":
             keep_alive = "90s"
             active_mode = fallback_mode or "local"

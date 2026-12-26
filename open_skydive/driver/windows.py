@@ -321,7 +321,7 @@ class WindowsDriver(PlatformDriver):
         try:
             import http.client
 
-            conn = http.client.HTTPConnection("127.0.0.1", 17421, timeout=0.12)
+            conn = http.client.HTTPConnection("127.0.0.1", 17421, timeout=0.25)
             try:
                 conn.request("GET", f"/observe?max_nodes={int(max_nodes)}&include_screenshot=0")
                 resp = conn.getresponse()
