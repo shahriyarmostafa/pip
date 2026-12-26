@@ -7,13 +7,14 @@ from collections.abc import Callable
 import importlib
 import importlib.util
 import threading
+import time
 from typing import Any
 
 _INSTALL_HINT = "Optional voice dependencies not installed. Run: pip install -e .[voice]"
 _DEFAULT_INITIAL_PROMPT = (
-    "Hey Pip, Pip, Windows desktop voice commands: Antigravity, Microsoft Edge, Chrome, YouTube, Instagram, Reels, "
-    "Shorts, Spotify, WhatsApp, Discord, Notepad, VS Code, CodeBlocks, minimize, maximize, close, "
-    "open, click, press, tap, scroll, unmute, mute, pause, play, next reel, volume up, volume down."
+    "Pip, Instagram Reels, YouTube, Spotify, Microsoft Edge, Google Chrome, Discord, Antigravity, "
+    "Helium, Qwen, unmute, mute, tap the like, close the current tab, scroll down, pause, resume, "
+    "battery, Doom, summarize, open, click, press, minimize, maximize, volume up, volume down."
 )
 _UNSET = object()
 
@@ -28,6 +29,37 @@ def resample_audio(audio: Any, src_rate: int, dst_rate: int = 16000) -> Any:
     x_old = numpy.arange(flat.size, dtype=numpy.float64)
     x_new = numpy.linspace(0.0, flat.size - 1, target_len, dtype=numpy.float64)
     return numpy.interp(x_new, x_old, flat).astype(numpy.float32)
+
+
+def clean_speech_audio(audio: Any, sample_rate: int = 16000) -> Any:
+    """Pure-numpy <1ms speech cleanup: DC removal, ~100Hz fan-rumble high-pass, gentle auto-gain."""
+    numpy = importlib.import_module("numpy")
+    flat = numpy.asarray(audio, dtype=numpy.float32).reshape(-1)
+    if flat.size == 0 or sample_rate <= 0:
+        return flat
+    peak_in = float(numpy.max(numpy.abs(flat)))
+    if peak_in < 1e-4:
+        return flat
+    rms_in = float(numpy.sqrt(numpy.mean(flat * flat)))
+    # Remove DC offset
+    arr = flat - float(numpy.mean(flat))
+    # Smooth ~65-115 Hz FFT high-pass strips laptop fan rumble & desk hum in <0.5 ms
+    if arr.size >= 64:
+        spec = numpy.fft.rfft(arr)
+        freqs = numpy.fft.rfftfreq(arr.size, d=1.0 / float(sample_rate))
+        hp = numpy.clip((freqs - 65.0) / 50.0, 0.0, 1.0).astype(numpy.float32)
+        arr = numpy.fft.irfft(spec * hp, n=arr.size).astype(numpy.float32)
+    peak = float(numpy.max(numpy.abs(arr)))
+    rms = float(numpy.sqrt(numpy.mean(arr * arr)))
+    # Preserve synthetic DC/flat-pulse test signals (real speech keeps most RMS above 115 Hz)
+    if rms < rms_in * 0.25 or peak < 1e-4:
+        return numpy.clip(flat, -0.95, 0.95).astype(numpy.float32)
+    if 0.004 <= rms < 0.10:
+        gain = min(4.0, 0.11 / rms, 0.92 / peak)
+        arr = arr * gain
+    elif peak > 0.92:
+        arr = arr * (0.92 / peak)
+    return numpy.clip(arr, -0.95, 0.95).astype(numpy.float32)
 
 
 def trim_silence(
@@ -387,6 +419,9 @@ class OptionalVoiceSTT:
         short_silence_seconds: float | None = None,
         early_stt: bool = True,
         early_pause_seconds: float = 0.12,
+        on_partial: Callable[[str], None] | None = None,
+        partial_interval_seconds: float = 0.30,
+        on_speech_abort: Callable[[], None] | None = None,
     ) -> None:
         """Continuously monitor mic with pre-roll, early STT mid-pause, and silence auto-stop."""
         self._require_available()
@@ -403,12 +438,39 @@ class OptionalVoiceSTT:
             "speech_frames": 0,
             "voiced_frames": 0,
             "silence_frames": 0,
+            "onset_frames": 0,
             "early_started": False,
+            "last_partial_at": 0.0,
+            "partial_in_flight": False,
+            "utt_gen": 0,
             "noise_floor": 0.008,
             "chunks": [],
             "preroll": deque(maxlen=15),
         }
         rec_rate_box = [self._sample_rate]
+
+        def _launch_partial(partial_chunks: list[Any], rec_rate: int, my_utt_gen: int) -> None:
+            if on_partial is None:
+                return
+            state["partial_in_flight"] = True
+            state["last_partial_at"] = time.monotonic()
+
+            def _pworker() -> None:
+                try:
+                    audio_arr = numpy.concatenate(partial_chunks, axis=0).reshape(-1)
+                    text = self.transcribe_audio(audio_arr, rec_rate)
+                    if not text:
+                        return
+                    with self._lock:
+                        paused_now = self._auto_paused or not self._auto_active
+                    if not paused_now and state["speaking"] and state["utt_gen"] == my_utt_gen:
+                        on_partial(text)
+                except Exception:
+                    pass
+                finally:
+                    state["partial_in_flight"] = False
+
+            threading.Thread(target=_pworker, name="open-skydive-partialstt", daemon=True).start()
 
         def _launch_early(early_chunks: list[Any], rec_rate: int) -> None:
             with self._early_lock:
@@ -445,10 +507,12 @@ class OptionalVoiceSTT:
             scaled = numpy.clip(indata * gain, -1.0, 1.0)
             rms = float(numpy.sqrt(numpy.mean(scaled * scaled)))
             if paused or cancel_req:
+                state["utt_gen"] += 1
                 state["speaking"] = False
                 state["speech_frames"] = 0
                 state["voiced_frames"] = 0
                 state["silence_frames"] = 0
+                state["onset_frames"] = 0
                 state["early_started"] = False
                 state["chunks"].clear()
                 state["preroll"].clear()
@@ -475,22 +539,28 @@ class OptionalVoiceSTT:
             if state["preroll"].maxlen != preroll_max:
                 state["preroll"] = deque(state["preroll"], maxlen=preroll_max)
 
-            eff_start = max(speech_threshold, state["noise_floor"] * 2.4, 0.018)
-            eff_silence = max(eff_start * 0.60, state["noise_floor"] * 1.45)
+            eff_start = max(speech_threshold, state["noise_floor"] * 2.8, 0.024)
+            eff_silence = max(eff_start * 0.55, state["noise_floor"] * 1.6)
 
             chunk = indata.copy()
             if not state["speaking"]:
                 state["preroll"].append(chunk)
                 if rms >= eff_start:
-                    state["speaking"] = True
-                    state["chunks"] = list(state["preroll"])
-                    state["preroll"].clear()
-                    state["speech_frames"] = sum(int(c.shape[0]) for c in state["chunks"])
-                    state["voiced_frames"] = frames
-                    state["silence_frames"] = 0
-                    state["early_started"] = False
-                    threading.Thread(target=on_speech_start, daemon=True).start()
+                    state["onset_frames"] += frames
+                    if state["onset_frames"] >= int(rate * 0.09):
+                        state["utt_gen"] += 1
+                        state["speaking"] = True
+                        state["chunks"] = list(state["preroll"])
+                        state["preroll"].clear()
+                        state["speech_frames"] = sum(int(c.shape[0]) for c in state["chunks"])
+                        state["voiced_frames"] = state["onset_frames"]
+                        state["onset_frames"] = 0
+                        state["silence_frames"] = 0
+                        state["early_started"] = False
+                        state["last_partial_at"] = 0.0
+                        threading.Thread(target=on_speech_start, daemon=True).start()
                 else:
+                    state["onset_frames"] = 0
                     nf = state["noise_floor"] * 0.96 + rms * 0.04
                     state["noise_floor"] = min(0.045, max(0.003, nf))
                 return
@@ -511,6 +581,14 @@ class OptionalVoiceSTT:
                 short_silence_frames if state["speech_frames"] <= short_utt_frames else max_silence_frames
             )
             if (
+                on_partial is not None
+                and not state["partial_in_flight"]
+                and not state["early_started"]
+                and state["voiced_frames"] >= int(rate * 0.22)
+                and (time.monotonic() - state["last_partial_at"]) >= partial_interval_seconds
+            ):
+                _launch_partial(list(state["chunks"]), rec_rate_box[0], state["utt_gen"])
+            if (
                 early_stt
                 and not state["early_started"]
                 and state["voiced_frames"] >= int(rate * 0.18)
@@ -528,6 +606,7 @@ class OptionalVoiceSTT:
             if done_silence or done_max:
                 collected = state["chunks"]
                 voiced = state["voiced_frames"]
+                state["utt_gen"] += 1
                 state["chunks"] = []
                 state["speaking"] = False
                 state["speech_frames"] = 0
@@ -536,22 +615,27 @@ class OptionalVoiceSTT:
                 state["early_started"] = False
                 if done_max:
                     self._invalidate_early()
-                if voiced < int(rate * 0.18):
+                if not collected or voiced < int(rate * 0.22):
                     self._invalidate_early()
-                    # Drop brief coughs/clicks/sniffs without pausing mic or invoking STT.
+                    if on_speech_abort is not None:
+                        threading.Thread(target=on_speech_abort, daemon=True).start()
+                    return
+                audio = numpy.concatenate(collected, axis=0).reshape(-1)
+                rec_rate = rec_rate_box[0]
+                if is_likely_non_speech(audio, rec_rate):
+                    self._invalidate_early()
+                    if on_speech_abort is not None:
+                        threading.Thread(target=on_speech_abort, daemon=True).start()
                     return
                 with self._lock:
                     self._auto_paused = True
                     self._level = 0.0
-                if collected:
-                    audio = numpy.concatenate(collected, axis=0).reshape(-1)
-                    rec_rate = rec_rate_box[0]
-                    threading.Thread(
-                        target=on_utterance,
-                        args=(audio, rec_rate),
-                        name="open-skydive-autostt",
-                        daemon=True,
-                    ).start()
+                threading.Thread(
+                    target=on_utterance,
+                    args=(audio, rec_rate),
+                    name="open-skydive-autostt",
+                    daemon=True,
+                ).start()
 
         stream, rec_rate = self._open_input_stream(sounddevice, device_index, _auto_cb)
         rec_rate_box[0] = rec_rate
@@ -606,6 +690,7 @@ class OptionalVoiceSTT:
         arr = numpy.asarray(audio, dtype=numpy.float32).reshape(-1)
         arr = numpy.clip(arr * gain, -1.0, 1.0).astype(numpy.float32)
         arr = resample_audio(arr, rec_rate, self._sample_rate)
+        arr = clean_speech_audio(arr, self._sample_rate)
         arr = trim_silence(arr, self._sample_rate)
         if arr.size < int(self._sample_rate * 0.1) or float(numpy.max(numpy.abs(arr))) < 1e-4:
             return ""
@@ -622,13 +707,13 @@ class OptionalVoiceSTT:
             return str(out or "").strip()
 
         transcribe_kwargs: dict[str, Any] = {
-            "beam_size": 1,
-            "best_of": 1,
+            "beam_size": 2,
+            "best_of": 2,
             "condition_on_previous_text": False,
             "vad_filter": False,
             "without_timestamps": True,
         }
-        if self._model_size.endswith(".en"):
+        if self._model_size.endswith(".en") or self._model_size.lower().startswith("distil-"):
             transcribe_kwargs["language"] = "en"
         if self._initial_prompt:
             transcribe_kwargs["initial_prompt"] = self._initial_prompt

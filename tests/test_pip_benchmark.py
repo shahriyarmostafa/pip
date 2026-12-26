@@ -1181,3 +1181,87 @@ def test_auto_pick_ollama_model_preferences() -> None:
     with patch("open_skydive.config.list_ollama_models", return_value=[]):
         assert auto_pick_ollama_model("http://127.0.0.1:11434", "pip-brain:latest") == ("pip-brain:latest", [])
 
+
+def test_clean_speech_audio_dc_highpass_and_autogain() -> None:
+    import numpy as np
+    from open_skydive.voice.stt import clean_speech_audio
+
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / sr
+    # Pure silence stays silent
+    silent = np.zeros(sr, dtype=np.float32)
+    assert float(np.max(np.abs(clean_speech_audio(silent, sr)))) == 0.0
+
+    # Quiet 1 kHz speech-band tone + heavy DC offset + 40 Hz fan rumble
+    quiet = (0.02 * np.sin(2 * np.pi * 1000 * t) + 0.05 + 0.03 * np.sin(2 * np.pi * 40 * t)).astype(np.float32)
+    cleaned = clean_speech_audio(quiet, sr)
+    assert abs(float(np.mean(cleaned))) < 1e-3
+    assert float(np.max(np.abs(cleaned))) <= 0.95
+    # Quiet speech gets boosted cleanly after rumble removal
+    rms_out = float(np.sqrt(np.mean(cleaned * cleaned)))
+    assert rms_out > 0.04
+
+
+def test_voice_runtime_partial_transcript_lifecycle() -> None:
+    from open_skydive.voice_server import VoiceRuntime
+
+    captured: dict[str, object] = {}
+
+    class _FakeSTT:
+        def available(self) -> bool:
+            return True
+
+        def current_level(self) -> float:
+            return 0.2
+
+        def start_auto_listen(self, on_speech_start, on_utterance, on_partial=None, **_kw):
+            captured["start"] = on_speech_start
+            captured["partial"] = on_partial
+
+        def cancel_auto_utterance(self) -> None:
+            return None
+
+    rt = VoiceRuntime(stt=_FakeSTT())
+    assert rt.auto_status()["partial"] == ""
+    assert rt.start_auto()["ok"] is True
+    captured["start"]()
+    captured["partial"]("open instagram bills")
+    assert rt.auto_status()["partial"] == "open instagram reels"
+    rt.cancel_auto()
+    assert rt.auto_status()["partial"] == ""
+
+
+def test_voice_runtime_speech_abort_clears_hearing_and_partial() -> None:
+    import inspect
+    from open_skydive.voice.stt import OptionalVoiceSTT
+    from open_skydive.voice_server import VoiceRuntime
+
+    sig = inspect.signature(OptionalVoiceSTT.start_auto_listen)
+    assert "on_speech_abort" in sig.parameters
+    assert sig.parameters["partial_interval_seconds"].default == 0.30
+
+    captured: dict[str, object] = {}
+
+    class _FakeSTT:
+        def available(self) -> bool:
+            return True
+
+        def current_level(self) -> float:
+            return 0.1
+
+        def start_auto_listen(self, on_speech_start, on_utterance, on_partial=None, on_speech_abort=None, **_kw):
+            captured["start"] = on_speech_start
+            captured["partial"] = on_partial
+            captured["abort"] = on_speech_abort
+
+    rt = VoiceRuntime(stt=_FakeSTT())
+    assert rt.start_auto()["ok"] is True
+    captured["start"]()
+    captured["partial"]("hello pip")
+    assert rt.auto_status()["hearing"] is True
+    assert rt.auto_status()["partial"] == "hello Pip"
+    captured["abort"]()
+    st = rt.auto_status()
+    assert st["hearing"] is False
+    assert st["partial"] == ""
+

@@ -521,6 +521,7 @@ export function useCompanion() {
     let alive = true;
     let sawHearing = false;
     let sawTrans = false;
+    let lastPartial = '';
     let lastAutoStartAt = performance.now();
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
@@ -529,7 +530,7 @@ export function useCompanion() {
 
     const applyMicStatus = (st: {
       enabled: boolean; paused: boolean; hearing: boolean; transcribing: boolean;
-      seq: number; text: string; level: number; error: string;
+      seq: number; text: string; partial?: string; level: number; error: string;
     }) => {
       if (!alive) return;
       if (autoSeqRef.current < 0) autoSeqRef.current = st.seq;
@@ -550,21 +551,31 @@ export function useCompanion() {
           emit('listening');
           react('curious');
         }
+        if (st.partial && st.partial !== lastPartial) {
+          lastPartial = st.partial;
+          showCaption({ text: '', heard: st.partial, streaming: true });
+        }
       } else if (st.transcribing && !sawTrans) {
         sawTrans = true;
         sawHearing = false;
         audio.setExternalLevel(null);
         emit('processing');
       } else if (!st.hearing && !st.transcribing && (sawHearing || sawTrans)) {
+        const hadPartial = Boolean(lastPartial);
         sawHearing = false;
         sawTrans = false;
+        lastPartial = '';
         audio.setExternalLevel(null);
-        if (live.current.state.activity === 'listening') emit('idle');
+        if (live.current.state.activity === 'listening') {
+          if (hadPartial) hideCaption();
+          emit('idle');
+        }
       }
       if (st.seq > autoSeqRef.current && st.text) {
         autoSeqRef.current = st.seq;
         sawHearing = false;
         sawTrans = false;
+        lastPartial = '';
         audio.setExternalLevel(null);
         fetch(`${VOICE_URL}/mic/auto/pause`, { method: 'POST' }).catch(() => {});
         dispatch({ type: 'open', open: false });

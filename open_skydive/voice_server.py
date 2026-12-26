@@ -3937,6 +3937,7 @@ class VoiceRuntime:
         self._auto_transcribing = False
         self._auto_seq = int(initial_seq)
         self._auto_text = ""
+        self._auto_partial = ""
         self._auto_error = ""
 
     def status(self) -> dict[str, Any]:
@@ -4096,6 +4097,7 @@ class VoiceRuntime:
             trans = self._auto_transcribing
             seq = self._auto_seq
             text = self._auto_text
+            partial = self._auto_partial
             err = self._auto_error
         level = self.stt.current_level() if (enabled and not paused) else 0.0
         return {
@@ -4105,6 +4107,7 @@ class VoiceRuntime:
             "transcribing": trans,
             "seq": seq,
             "text": text,
+            "partial": partial,
             "level": round(float(level), 4),
             "error": err,
         }
@@ -4115,11 +4118,25 @@ class VoiceRuntime:
                 active = self._auto_enabled and not self._auto_paused
                 if active:
                     self._auto_hearing = True
+                    self._auto_partial = ""
             if active and self._on_speech_hook is not None:
                 try:
                     self._on_speech_hook()
                 except Exception:
                     pass
+
+        def _on_partial(raw_text: str) -> None:
+            clean = _normalize_transcript(raw_text)
+            if not clean or _is_noise_transcript(clean):
+                return
+            with self._lock:
+                if self._auto_enabled and self._auto_hearing and not self._auto_paused:
+                    self._auto_partial = clean
+
+        def _on_speech_abort() -> None:
+            with self._lock:
+                self._auto_hearing = False
+                self._auto_partial = ""
 
         def _on_utterance(audio: Any, rec_rate: int) -> None:
             with self._lock:
@@ -4127,6 +4144,7 @@ class VoiceRuntime:
                     return
                 self._auto_hearing = False
                 self._auto_transcribing = True
+                self._auto_partial = ""
             text = ""
             err = ""
             early_hit = False
@@ -4211,13 +4229,34 @@ class VoiceRuntime:
                 except Exception:
                     pass
 
-        self.stt.start_auto_listen(
-            on_speech_start=_on_speech_start,
-            on_utterance=_on_utterance,
-            silence_seconds=0.36,
-            short_silence_seconds=0.24,
-            speech_threshold=0.011,
-        )
+        try:
+            self.stt.start_auto_listen(
+                on_speech_start=_on_speech_start,
+                on_utterance=_on_utterance,
+                silence_seconds=0.36,
+                short_silence_seconds=0.24,
+                speech_threshold=0.011,
+                on_partial=_on_partial,
+                on_speech_abort=_on_speech_abort,
+            )
+        except TypeError:
+            try:
+                self.stt.start_auto_listen(
+                    on_speech_start=_on_speech_start,
+                    on_utterance=_on_utterance,
+                    silence_seconds=0.36,
+                    short_silence_seconds=0.24,
+                    speech_threshold=0.011,
+                    on_partial=_on_partial,
+                )
+            except TypeError:
+                self.stt.start_auto_listen(
+                    on_speech_start=_on_speech_start,
+                    on_utterance=_on_utterance,
+                    silence_seconds=0.36,
+                    short_silence_seconds=0.24,
+                    speech_threshold=0.011,
+                )
 
     def start_auto(self) -> dict[str, Any]:
         if not self.stt.available():
@@ -4252,6 +4291,7 @@ class VoiceRuntime:
             self._auto_paused = False
             self._auto_hearing = False
             self._auto_transcribing = False
+            self._auto_partial = ""
         if hasattr(self.stt, "stop_auto_listen"):
             try:
                 self.stt.stop_auto_listen()
@@ -4263,6 +4303,7 @@ class VoiceRuntime:
         with self._lock:
             self._auto_paused = True
             self._auto_hearing = False
+            self._auto_partial = ""
         if hasattr(self.stt, "pause_auto_listen"):
             try:
                 self.stt.pause_auto_listen()
@@ -4275,6 +4316,7 @@ class VoiceRuntime:
             self._auto_hearing = False
             self._auto_transcribing = False
             self._auto_paused = True
+            self._auto_partial = ""
             self._auto_error = ""
         if hasattr(self.stt, "cancel_auto_utterance"):
             try:
@@ -4420,6 +4462,7 @@ def make_handler(
                         initial_mic.get("transcribing"),
                         initial_mic.get("seq"),
                         initial_mic.get("text"),
+                        initial_mic.get("partial"),
                         initial_mic.get("error"),
                         round(float(initial_mic.get("level") or 0.0), 3),
                     )
@@ -4443,6 +4486,7 @@ def make_handler(
                             st.get("transcribing"),
                             st.get("seq"),
                             st.get("text"),
+                            st.get("partial"),
                             st.get("error"),
                             round(float(st.get("level") or 0.0), 3),
                         )
