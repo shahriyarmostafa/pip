@@ -174,6 +174,8 @@ const MODE_HINTS: Record<'auto' | 'smart' | 'online' | 'offline', string> = {
   offline: 'Runs strictly on local Qwen (Ollama) with zero network access.',
 };
 
+const SIDE_CAR_URL = 'http://127.0.0.1:17420';
+
 function SettingsView({
   s, set, routingPref, setRoutingPref, pipProfile, setPipProfile, isOnline, routeMode,
 }: {
@@ -186,6 +188,36 @@ function SettingsView({
   isOnline: boolean;
   routeMode: Controller['routeMode'];
 }) {
+  const [localModels, setLocalModels] = useState<string[]>([]);
+  const [activeLocal, setActiveLocal] = useState('');
+  const [modelsLoading, setModelsLoading] = useState(false);
+
+  const refreshModels = () => {
+    setModelsLoading(true);
+    fetch(`${SIDE_CAR_URL}/models`, { signal: AbortSignal.timeout(2500) })
+      .then(r => r.json())
+      .then((d: { active?: string; models?: string[] }) => {
+        if (Array.isArray(d.models)) setLocalModels(d.models);
+        if (d.active) setActiveLocal(d.active);
+      })
+      .catch(() => {})
+      .finally(() => setModelsLoading(false));
+  };
+
+  useEffect(() => {
+    if (s.backend === 'skydive') refreshModels();
+  }, [s.backend]);
+
+  const pickLocalModel = (nextModel: string) => {
+    setActiveLocal(nextModel);
+    set({ model: nextModel });
+    fetch(`${SIDE_CAR_URL}/model`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: nextModel }),
+    }).catch(() => {});
+  };
+
   const activePref: 'auto' | 'smart' | 'online' | 'offline' =
     routingPref === 'local' ? 'offline' : routingPref;
   const liveTag = (() => {
@@ -270,7 +302,24 @@ function SettingsView({
       )}
       {(s.backend === 'ollama' || s.backend === 'skydive') && <>
         <label className="row"><span>Address</span><input value={s.url} onChange={e => set({ url: e.target.value })} /></label>
-        <label className="row"><span>Model</span><input value={s.model} placeholder="First Gemma found" onChange={e => set({ model: e.target.value })} /></label>
+        {s.backend === 'skydive' && localModels.length > 0 ? (
+          <label className="row">
+            <span>Local model</span>
+            <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <select value={activeLocal || s.model || localModels[0]} onChange={e => pickLocalModel(e.target.value)}>
+                {localModels.map(m => <option key={m} value={m}>{m}</option>)}
+              </select>
+              <button type="button" onClick={refreshModels} disabled={modelsLoading} title="Refresh installed Ollama models">↻</button>
+            </span>
+          </label>
+        ) : (
+          <>
+            <label className="row"><span>Model</span><input value={s.model} placeholder="Auto-detect Ollama model" onChange={e => set({ model: e.target.value })} /></label>
+            {s.backend === 'skydive' && (
+              <small className="hint">Start Ollama &amp; pull a model (e.g. <code>ollama pull qwen2.5:3b</code>), then reopen Settings.</small>
+            )}
+          </>
+        )}
       </>}
       <p className="hint">Ctrl or ⌘ + Shift + Space opens the panel. Ctrl or ⌘ + Shift + M starts listening.</p>
     </div>

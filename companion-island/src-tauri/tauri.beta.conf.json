@@ -1,0 +1,9 @@
+{
+  "productName": "Pip Beta",
+  "version": "0.1.0-beta.1",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": ["sidecar/pip-sidecar.exe"]
+  }
+}

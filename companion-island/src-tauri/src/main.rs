@@ -56,6 +56,37 @@ fn shutdown_sidecar() {
     }
 }
 
+/// Auto-launch bundled `pip-sidecar.exe` if port 17420 is not already serving.
+fn ensure_sidecar_started() {
+    let addr: SocketAddr = "127.0.0.1:17420".parse().unwrap();
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+        return;
+    }
+    let Ok(exe_path) = std::env::current_exe() else { return };
+    let Some(exe_dir) = exe_path.parent() else { return };
+    let candidates = [
+        exe_dir.join("sidecar").join("pip-sidecar.exe"),
+        exe_dir.join("pip-sidecar.exe"),
+    ];
+    let Some(sidecar) = candidates.into_iter().find(|p| p.is_file()) else { return };
+    let mut cmd = std::process::Command::new(&sidecar);
+    if std::env::var_os("HF_HOME").is_none() {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            let hf = std::path::PathBuf::from(local_app).join("Pip").join("cache").join("hf");
+            cmd.env("HF_HOME", hf);
+        }
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let _ = cmd.spawn();
+}
+
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     shutdown_sidecar();
@@ -229,6 +260,7 @@ fn main() {
                 }
             }
             watch_cursor(app.handle().clone());
+            ensure_sidecar_started();
             native_capture::start_server();
             Ok(())
         })

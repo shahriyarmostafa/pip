@@ -10,7 +10,7 @@ from pathlib import Path
 
 from open_skydive.agent import AgentController
 from open_skydive.antigravity_client import AntigravityClient, ConnectivityCache
-from open_skydive.config import AppConfig, load_api_key, load_config
+from open_skydive.config import AppConfig, get_user_data_dir, load_api_key, load_config
 from open_skydive.driver.windows import WindowsDriver
 from open_skydive.privacy import AuditLogger, PrivacyShield
 from open_skydive.router import OpenRouterClient
@@ -61,7 +61,7 @@ def _should_show_privacy_notice(state_dir: Path) -> bool:
 
 def build_app(base_dir: Path | None = None) -> AppContainer:
     """Wire all Open Skydive services without launching a GUI loop or network request."""
-    root = Path(base_dir) if base_dir is not None else _PACKAGE_ROOT
+    root = Path(base_dir) if base_dir is not None else get_user_data_dir()
     config = load_config(root)
     api_key = load_api_key(root)
     config_path = root / "config.json"

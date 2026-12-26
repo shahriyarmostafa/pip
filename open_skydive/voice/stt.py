@@ -98,6 +98,7 @@ class OptionalVoiceSTT:
         self._auto_stream: Any = None
         self._auto_paused: bool = False
         self._auto_active: bool = False
+        self._auto_cancel_req: bool = False
         self._model: Any = None
         self._model_lock = threading.Lock()
         self._early_lock = threading.Lock()
@@ -369,6 +370,14 @@ class OptionalVoiceSTT:
             finally:
                 stream.close()
 
+    def cancel_auto_utterance(self) -> None:
+        """Immediately abort any in-progress auto-listen utterance and pause."""
+        with self._lock:
+            self._auto_paused = True
+            self._auto_cancel_req = True
+            self._level = 0.0
+        self._invalidate_early()
+
     def start_auto_listen(
         self,
         on_speech_start: Callable[[], None],
@@ -395,6 +404,7 @@ class OptionalVoiceSTT:
             "voiced_frames": 0,
             "silence_frames": 0,
             "early_started": False,
+            "noise_floor": 0.008,
             "chunks": [],
             "preroll": deque(maxlen=15),
         }
@@ -428,10 +438,13 @@ class OptionalVoiceSTT:
                 if not self._auto_active:
                     return
                 paused = self._auto_paused
+                cancel_req = self._auto_cancel_req
+                if cancel_req:
+                    self._auto_cancel_req = False
                 gain = self._gain
             scaled = numpy.clip(indata * gain, -1.0, 1.0)
             rms = float(numpy.sqrt(numpy.mean(scaled * scaled)))
-            if paused:
+            if paused or cancel_req:
                 state["speaking"] = False
                 state["speech_frames"] = 0
                 state["voiced_frames"] = 0
@@ -457,15 +470,18 @@ class OptionalVoiceSTT:
             )
             short_utt_frames = int(rate * 1.35)
             short_silence_frames = int(rate * eff_short)
-            max_utt_frames = int(rate * 14.0)
+            max_utt_frames = int(rate * 8.5)
             preroll_max = max(3, int(round((rate * 0.30) / max(1, frames))))
             if state["preroll"].maxlen != preroll_max:
                 state["preroll"] = deque(state["preroll"], maxlen=preroll_max)
 
+            eff_start = max(speech_threshold, state["noise_floor"] * 2.4, 0.018)
+            eff_silence = max(eff_start * 0.60, state["noise_floor"] * 1.45)
+
             chunk = indata.copy()
             if not state["speaking"]:
                 state["preroll"].append(chunk)
-                if rms >= speech_threshold:
+                if rms >= eff_start:
                     state["speaking"] = True
                     state["chunks"] = list(state["preroll"])
                     state["preroll"].clear()
@@ -474,13 +490,16 @@ class OptionalVoiceSTT:
                     state["silence_frames"] = 0
                     state["early_started"] = False
                     threading.Thread(target=on_speech_start, daemon=True).start()
+                else:
+                    nf = state["noise_floor"] * 0.96 + rms * 0.04
+                    state["noise_floor"] = min(0.045, max(0.003, nf))
                 return
 
             state["chunks"].append(chunk)
             state["speech_frames"] += frames
-            if rms >= speech_threshold * 0.65:
+            if rms >= eff_silence:
                 state["voiced_frames"] += frames
-            if rms < speech_threshold * 0.55:
+            if rms < eff_silence:
                 state["silence_frames"] += frames
             else:
                 state["silence_frames"] = 0

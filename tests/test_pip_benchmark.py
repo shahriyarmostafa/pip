@@ -1020,3 +1020,164 @@ def test_helium_one_shot_skill_distillation_and_replay(tmp_path: Path) -> None:
         "export image in Photopea",
         learned_hint='click "File" -> click "Export As"',
     )
+
+
+def test_close_current_tab_only_sends_ctrl_w() -> None:
+    drv = _RecordingDriver()
+    msg = try_instant_action("Close the current tab only.", drv)
+    assert msg == "Done — closed the current tab."
+    assert drv.actions == [Action(type="hotkey", keys=["ctrl", "w"])]
+
+
+def test_reels_stt_fixes_bills_and_wheels() -> None:
+    assert "instagram reels" in _normalize_transcript("Open Instagram bills").lower()
+    assert "instagram reels" in _normalize_transcript("unmute the Instagram wheels").lower()
+
+
+def test_browser_unmute_clicks_audio_button_before_m_fallback() -> None:
+    drv = _RecordingDriver()
+    clicked_labels: list[str] = []
+
+    def _fake_find(label: str, _driver, shield=None):
+        clicked_labels.append(label)
+        if label == "Audio is muted":
+            return ("Audio is muted", (100, 100))
+        return None
+
+    with patch("open_skydive.voice_server._find_and_click_label", side_effect=_fake_find):
+        msg = try_instant_action("Unmute the Instagram reels.", drv)
+    assert msg == "Done — unmuted."
+    assert clicked_labels[0] == "Audio is muted"
+    assert drv.actions == []
+
+    # Falls back to 'm' only when no audio button exists on screen
+    with patch("open_skydive.voice_server._find_and_click_label", return_value=None):
+        msg2 = try_instant_action("Unmute the Instagram reels.", drv)
+    assert msg2 == "Done — unmuted."
+    assert drv.actions == [Action(type="hotkey", keys=["m"])]
+
+
+def test_battery_status_fast_path_and_chat_history_specs(tmp_path: Path) -> None:
+    import threading
+    from open_skydive.voice_server import AgentBridgeRuntime
+
+    cfg = AppConfig(llm_provider="ollama", routing_mode="offline", ollama_model="pip-brain")
+    fake_app = SimpleNamespace(
+        config=cfg,
+        state_dir=tmp_path,
+        shield=None,
+        driver=_RecordingDriver(),
+        agent=MagicMock(),
+    )
+    bridge = AgentBridgeRuntime(app_container=fake_app)
+
+    with patch("open_skydive.voice_server._get_battery_status", return_value="Your laptop battery is at 82% (plugged in and charging)."):
+        res = bridge.run("How much battery do I have left on my laptop?")
+    assert res["ok"] is True
+    assert "82%" in res["instant_reply"]
+    assert res["route_mode"] == "direct"
+    assert len(bridge._chat_history) == 1
+
+    # Verify _run_fast_chat injects prior turns and PC specs into Ollama payload
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_lines(self):
+            yield json.dumps({"message": {"content": "Yes, on low settings."}, "done": True})
+
+    class _FakeClient:
+        def stream(self, _method, _url, json=None):
+            captured["payload"] = json
+            return _FakeResp()
+
+    bridge._http = _FakeClient()
+    with patch("open_skydive.voice_server._get_pc_specs", return_value="AMD Ryzen 5 7520U, 16 GB RAM, AMD Radeon 610M"):
+        bridge._run_id = 99
+        bridge._running = True
+        bridge._run_fast_chat(99, "Can my laptop run Doom?", threading.Event(), cfg)
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    msgs = payload["messages"]
+    assert "Ryzen 5 7520U" in msgs[0]["content"]
+    assert any("battery" in m["content"].lower() for m in msgs if m["role"] == "user")
+    assert any("82%" in m["content"] for m in msgs if m["role"] == "assistant")
+
+
+def test_run_auto_stops_stale_running_agent(tmp_path: Path) -> None:
+    import threading
+    from open_skydive.voice_server import AgentBridgeRuntime
+
+    cfg = AppConfig(llm_provider="ollama", routing_mode="offline", ollama_model="pip-brain")
+    running_ev = threading.Event()
+    running_ev.set()
+    stopped = []
+
+    def _stop():
+        stopped.append(True)
+        running_ev.clear()
+
+    fake_agent = SimpleNamespace(_running=running_ev, stop=_stop, run_goal=MagicMock())
+    fake_app = SimpleNamespace(
+        config=cfg,
+        state_dir=tmp_path,
+        shield=None,
+        driver=_RecordingDriver(),
+        agent=fake_agent,
+    )
+    bridge = AgentBridgeRuntime(app_container=fake_app)
+    res = bridge.run("click the hidden menu button")
+    assert res["ok"] is True
+    assert stopped == [True]
+    fake_agent.run_goal.assert_called_once()
+
+
+def test_voice_runtime_cancel_auto_and_stt_cancel_utterance() -> None:
+    from open_skydive.voice.stt import OptionalVoiceSTT
+    from open_skydive.voice_server import VoiceRuntime
+
+    stt = OptionalVoiceSTT()
+    stt._auto_paused = False
+    stt._auto_cancel_req = False
+    stt._level = 0.8
+    stt.cancel_auto_utterance()
+    assert stt._auto_paused is True
+    assert stt._auto_cancel_req is True
+    assert stt._level == 0.0
+
+    rt = VoiceRuntime(stt=stt)
+    with rt._lock:
+        rt._auto_hearing = True
+        rt._auto_transcribing = True
+        rt._auto_paused = False
+    res = rt.cancel_auto()
+    assert res == {"ok": True, "paused": True}
+    assert rt._auto_hearing is False
+    assert rt._auto_transcribing is False
+    assert rt._auto_paused is True
+
+
+def test_auto_pick_ollama_model_preferences() -> None:
+    from open_skydive.config import auto_pick_ollama_model
+
+    with patch("open_skydive.config.list_ollama_models", return_value=["llama3.2:1b", "qwen2.5:3b", "pip-brain:latest", "pip-brain-v3:latest"]):
+        assert auto_pick_ollama_model("http://127.0.0.1:11434", "llama3.2:1b")[0] == "llama3.2:1b"
+        assert auto_pick_ollama_model("http://127.0.0.1:11434", "missing-model")[0] == "pip-brain-v3:latest"
+
+    with patch("open_skydive.config.list_ollama_models", return_value=["llama3.2:1b", "qwen2.5:3b", "pip-brain:latest"]):
+        assert auto_pick_ollama_model("http://127.0.0.1:11434", "missing-model")[0] == "pip-brain:latest"
+
+    with patch("open_skydive.config.list_ollama_models", return_value=["llama3.2:1b", "qwen2.5:3b"]):
+        assert auto_pick_ollama_model("http://127.0.0.1:11434", "missing-model")[0] == "qwen2.5:3b"
+
+    with patch("open_skydive.config.list_ollama_models", return_value=[]):
+        assert auto_pick_ollama_model("http://127.0.0.1:11434", "pip-brain:latest") == ("pip-brain:latest", [])
+

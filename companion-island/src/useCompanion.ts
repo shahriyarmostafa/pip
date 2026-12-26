@@ -51,6 +51,7 @@ export function useCompanion() {
   const captionHideTimer = useRef(0);
   const autoSeqRef = useRef(-1);
   const autoResumeTimer = useRef(0);
+  const cancelHoldUntilRef = useRef(0);
   const autoOpenedConfirmRef = useRef(false);
   const [reaction, setReaction] = useState<{ kind: Reaction; n: number } | null>(null);
   const react = useCallback((kind: Reaction) => setReaction(r => ({ kind, n: (r?.n ?? 0) + 1 })), []);
@@ -215,13 +216,19 @@ export function useCompanion() {
   }, []);
 
   /** Cancels whatever is in flight so a new action never collides with an old timer. */
-  const interrupt = useCallback(() => {
+  const interrupt = useCallback((opts?: { userCancel?: boolean }) => {
     voiceSession.current++;
     clearInterval(voicePoll.current);
     voicePoll.current = 0;
     if (sidecarRecording.current) {
       sidecarRecording.current = false;
       fetch(`${VOICE_URL}/mic/cancel`, { method: 'POST' }).catch(() => {});
+    }
+    if (opts?.userCancel) {
+      cancelHoldUntilRef.current = performance.now() + 3500;
+      clearTimeout(autoResumeTimer.current);
+      fetch(`${VOICE_URL}/mic/auto/cancel`, { method: 'POST' }).catch(() => {});
+      fetch(`${VOICE_URL}/agent/stop`, { method: 'POST' }).catch(() => {});
     }
     fetch(`${VOICE_URL}/tts/stop`, { method: 'POST' }).catch(() => {});
     abort.current?.abort();
@@ -230,6 +237,7 @@ export function useCompanion() {
     timers.current = [];
     window.speechSynthesis?.cancel();
     audio.set('off');
+    audio.setExternalLevel(null);
   }, []);
 
   const settle = (event: AgentEvent, ms: number) => { emit(event); later(() => emit('idle'), ms); };
@@ -239,6 +247,7 @@ export function useCompanion() {
   }, []);
 
   const listen = () => {
+    cancelHoldUntilRef.current = 0;
     interrupt();
     const mySession = voiceSession.current;
     if (live.current.settings.backend === 'skydive') {
@@ -444,6 +453,7 @@ export function useCompanion() {
   };
 
   const send = (text: string, opts?: { voice?: boolean }) => {
+    cancelHoldUntilRef.current = 0;
     react('nod');
     run(chat.id, [...chat.messages.filter(m => m.content), { role: 'user', content: text.trim() }], opts);
   };
@@ -453,8 +463,7 @@ export function useCompanion() {
   };
   const stop = () => {
     const wasSkydive = live.current.settings.backend === 'skydive';
-    interrupt();
-    fetch(`${VOICE_URL}/agent/stop`, { method: 'POST' }).catch(() => {});
+    interrupt({ userCancel: true });
     setPendingConfirm(null);
     setVoiceMode(false);
     react('surprised');
@@ -469,7 +478,7 @@ export function useCompanion() {
       });
     }
     settle('interrupted', 1100);
-    scheduleAutoResume(400);
+    scheduleAutoResume(3500);
   };
   const takeOver = stop;
   const toggleHandsFree = useCallback(() => {
@@ -477,17 +486,17 @@ export function useCompanion() {
   }, [setSettings]);
   const toggleMic = () => state.activity === 'listening' ? finishListening() : listen();
   const toggleVoice = () => {
-    if (voiceMode) { setVoiceMode(false); interrupt(); emit('idle'); }
+    if (voiceMode) { setVoiceMode(false); interrupt({ userCancel: true }); emit('idle'); scheduleAutoResume(3500); }
     else { setVoiceMode(true); listen(); }
   };
 
-  const endVoice = () => { interrupt(); setVoiceMode(false); react('nod'); emit('idle'); };
+  const endVoice = () => { interrupt({ userCancel: true }); setVoiceMode(false); react('nod'); emit('idle'); scheduleAutoResume(3500); };
   /** Talking over the assistant: drop what it was doing and listen. */
   const bargeIn = () => { listen(); react('surprised'); };
 
   const open = () => { dispatch({ type: 'open', open: true }); react('wiggle'); };
   const close = () => {
-    if (state.activity === 'listening' || voiceMode) { interrupt(); emit('idle'); setVoiceMode(false); }
+    if (state.activity === 'listening' || voiceMode) { interrupt({ userCancel: true }); emit('idle'); setVoiceMode(false); scheduleAutoResume(3500); }
     dispatch({ type: 'open', open: false });
   };
   const newChat = () => {
@@ -530,6 +539,7 @@ export function useCompanion() {
         fetch(`${VOICE_URL}/mic/auto/start`, { method: 'POST' }).catch(() => {});
       }
       if (st.hearing && !st.paused) {
+        if (performance.now() < cancelHoldUntilRef.current) return;
         sawHearing = true;
         audio.setExternalLevel(st.level);
         if (live.current.state.open) {

@@ -4,25 +4,39 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+import ctypes
 import difflib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, urlparse
 
+if sys.platform == "win32":
+    import winreg
+else:  # pragma: no cover
+    winreg = None  # type: ignore[assignment]
+
 from open_skydive.antigravity_client import (
     AntigravityError,
     AntigravityOfflineError,
     AntigravityQuotaError,
 )
-from open_skydive.config import load_config
+from open_skydive.config import (
+    auto_pick_ollama_model,
+    get_user_data_dir,
+    list_ollama_models,
+    load_config,
+)
 from open_skydive.router import is_complex_prompt
 from open_skydive.driver import win32_input, win32_ocr, win32_uia
 from open_skydive.driver.live_screen import LiveScreenCache
@@ -227,6 +241,10 @@ def _focus_target_desktop(driver: Any) -> None:
 
 _MINIMIZE_RE = re.compile(r"^minimize(?:\s+the)?(?:\s+(.+))?$", re.IGNORECASE)
 _MAXIMIZE_RE = re.compile(r"^maximize(?:\s+the)?(?:\s+(.+))?$", re.IGNORECASE)
+_CLOSE_CURRENT_TAB_RE = re.compile(
+    r"^close\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:current\s+|active\s+)?tab(?:\s+only)?$",
+    re.IGNORECASE,
+)
 _CLOSE_RE = re.compile(r"^close(?:\s+the)?\s+(.+)$", re.IGNORECASE)
 _CLICK_LABEL_RE = re.compile(
     r"^(?:click|press|tap|hit|select|push)(?:\s+on)?(?:\s+the)?\s+(.+?)(?:\s+(?:button|icon|link|tab|option))?$",
@@ -241,9 +259,146 @@ _YT_SHORTS_COMPOUND_RE = re.compile(
     re.IGNORECASE,
 )
 _VIDEO_MUTE_RE = re.compile(
-    r"^(?:unmute|mute)(?:\s+(?:my|the|this))?\s+(?:reels?|video|shorts?|audio|sound|player|it|this)$",
+    r"^(?:unmute|mute)(?:\s+(?:my|the|this))?(?:\s+(?:instagram|youtube|tiktok|facebook|twitter|x))?\s+(?:reels?|video|shorts?|audio|sound|player|it|this)$",
     re.IGNORECASE,
 )
+_BATTERY_Q_RE = re.compile(
+    r"\b(?:battery|charge|charging|power\s+left|how\s+much\s+battery|battery\s+life|battery\s+level|battery\s+percentage)\b",
+    re.IGNORECASE,
+)
+_PC_SPECS_Q_RE = re.compile(
+    r"\b(?:my\s+(?:laptop|pc|computer|gpu|cpu|ram|specs?|hardware|machine)|can\s+(?:my\s+laptop|my\s+pc|this\s+laptop|this\s+pc|i)\s+run|specs?\s+of|system\s+specs?)\b",
+    re.IGNORECASE,
+)
+
+
+def _ensure_ollama_running(base_url: str) -> bool:
+    """Return True if Ollama responds on base_url; attempt hidden auto-start if installed."""
+    if list_ollama_models(base_url, timeout=0.6):
+        return True
+    if sys.platform != "win32":
+        return False
+    cands = [
+        shutil.which("ollama"),
+        r"D:\ollama\ollama.exe",
+        str(Path(os.environ.get("LOCALAPPDATA") or "") / "Programs" / "Ollama" / "ollama.exe"),
+    ]
+    exe = next((c for c in cands if c and Path(c).is_file()), None)
+    if not exe:
+        return False
+    try:
+        subprocess.Popen(
+            [exe, "serve"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000,
+        )
+    except Exception:
+        return False
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if list_ollama_models(base_url, timeout=0.4):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_byte),
+        ("BatteryFlag", ctypes.c_byte),
+        ("BatteryLifePercent", ctypes.c_byte),
+        ("SystemStatusFlag", ctypes.c_byte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+_PC_SPECS_CACHE: str | None = None
+
+
+def _get_battery_status() -> str | None:
+    """Return instant Windows battery percentage & charging status via GetSystemPowerStatus."""
+    if sys.platform != "win32":
+        return None
+    try:
+        sps = _SYSTEM_POWER_STATUS()
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+            return None
+        bflag = int(sps.BatteryFlag) & 0xFF
+        pct = int(sps.BatteryLifePercent) & 0xFF
+        ac = int(sps.ACLineStatus) & 0xFF
+        if (bflag & 128) or pct == 255:
+            return "This PC is running on AC power (no battery detected)."
+        if ac == 1:
+            state = "plugged in and charging" if (bflag & 8) else "plugged in"
+            return f"Your laptop battery is at {pct}% ({state})."
+        life = int(sps.BatteryLifeTime)
+        if 0 < life < 0xFFFFFFFF:
+            hrs = life // 3600
+            mins = (life % 3600) // 60
+            rem = f"{hrs}h {mins}m remaining" if hrs > 0 else f"{mins}m remaining"
+            return f"Your laptop battery is at {pct}% (on battery, about {rem})."
+        return f"Your laptop battery is at {pct}% (on battery)."
+    except Exception:
+        return None
+
+
+def _get_pc_specs() -> str:
+    """Return cached CPU, RAM, and GPU summary for local hardware questions (<20 ms)."""
+    global _PC_SPECS_CACHE
+    if _PC_SPECS_CACHE is not None:
+        return _PC_SPECS_CACHE
+    cpu = ""
+    ram = ""
+    gpu = ""
+    if sys.platform == "win32" and winreg is not None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                cpu = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+        except Exception:
+            pass
+        try:
+            mem = _MEMORYSTATUSEX()
+            mem.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                gb = round(float(mem.ullTotalPhys) / (1024.0 ** 3))
+                ram = f"{gb} GB RAM"
+        except Exception:
+            pass
+        try:
+            gpu_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, gpu_key) as root_k:
+                for idx in range(6):
+                    try:
+                        with winreg.OpenKey(root_k, f"{idx:04d}") as sub_k:
+                            desc = str(winreg.QueryValueEx(sub_k, "DriverDesc")[0]).strip()
+                            if desc and "basic display" not in desc.lower():
+                                gpu = desc
+                                break
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+    if not cpu:
+        cpu = platform.processor() or "Unknown CPU"
+    parts = [p for p in (cpu, ram, gpu) if p]
+    _PC_SPECS_CACHE = ", ".join(parts) if parts else "Windows PC"
+    return _PC_SPECS_CACHE
 _CHAIN_SPLIT_RE = re.compile(
     r"\s*(?:,\s*(?:and\s+then|then|and|or)\s+|,\s+|\s+(?:and\s+then|then|and|or)\s+)",
     re.IGNORECASE,
@@ -280,7 +435,7 @@ _ANTIGRAVITY_FIX_RE = re.compile(
 )
 _EDGE_FIX_RE = re.compile(r"\bmicrosoft\s+age\b", re.IGNORECASE)
 _UNMUTE_FIX_RE = re.compile(r"\b(?:un\s+mute|on\s+mute)\b", re.IGNORECASE)
-_REELS_FIX_RE = re.compile(r"\b(?:reals|riels)\b", re.IGNORECASE)
+_REELS_FIX_RE = re.compile(r"\b(?:reals|riels|bills|wheels|deals|feels|heels)\b", re.IGNORECASE)
 _PLAY_MEDIA_RE = re.compile(
     r"^play(?:\s+the)?\s+(.+?)(?:\s+on\s+(youtube|spotify))?$",
     re.IGNORECASE,
@@ -1122,10 +1277,21 @@ def _try_instant_clause(
         return "Done — toggled system mute."
     if _VIDEO_MUTE_RE.match(text) or low_full in ("mute", "unmute", "toggle mute"):
         explicit_video = bool(_VIDEO_MUTE_RE.match(text))
+        want_unmute = low_full.startswith("unmute")
+        want_mute = low_full.startswith("mute")
         if explicit_video or _is_browser_window(_top_desktop_window(driver)):
             _focus_target_desktop(driver)
+            if want_unmute:
+                labels = ("Audio is muted", "Unmute", "Toggle audio", "Mute")
+            elif want_mute:
+                labels = ("Audio is playing", "Mute", "Toggle audio", "Unmute")
+            else:
+                labels = ("Toggle audio", "Audio is muted", "Audio is playing", "Unmute", "Mute")
+            for lbl in labels:
+                if _find_and_click_label(lbl, driver, shield=shield) is not None:
+                    return "Done — unmuted." if want_unmute else "Done — toggled video audio."
             driver.execute(Action(type="hotkey", keys=["m"]), [])
-            return "Done — unmuted." if low_full.startswith("unmute") else "Done — toggled video audio."
+            return "Done — unmuted." if want_unmute else "Done — toggled video audio."
         driver.execute(Action(type="hotkey", keys=["volume_mute"]), [])
         return "Done — toggled mute."
     if low_full in ("volume up", "turn volume up", "louder", "increase volume"):
@@ -1166,10 +1332,10 @@ def _try_instant_clause(
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "t"]), [])
         return "Done — opened a new tab."
-    if low_full in ("close tab",):
+    if low_full in ("close tab",) or _CLOSE_CURRENT_TAB_RE.match(text):
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "w"]), [])
-        return "Done — closed the tab."
+        return "Done — closed the current tab."
     if low_full in ("reopen tab", "reopen closed tab", "undo close tab", "restore closed tab"):
         _focus_target_desktop(driver)
         driver.execute(Action(type="hotkey", keys=["ctrl", "shift", "t"]), [])
@@ -1781,6 +1947,7 @@ class AgentBridgeRuntime:
         self._chat_cancel = threading.Event()
         self._queue_cancel = threading.Event()
         self._timings: deque[dict[str, Any]] = deque(maxlen=20)
+        self._chat_history: deque[tuple[str, str]] = deque(maxlen=8)
         self._http: Any = None
         if app_container is not None:
             self._sync_initial_route(app_container)
@@ -1820,14 +1987,50 @@ class AgentBridgeRuntime:
             return
         try:
             path = Path(cfg_path)
-            if not path.is_file():
-                return
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                raw[key] = value
-                path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+            raw: dict[str, Any] = {}
+            if path.is_file():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw = loaded
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            raw[key] = value
+            path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
         except Exception:
             pass
+
+    def list_local_models(self) -> dict[str, Any]:
+        app = self._ensure_app()
+        cfg = getattr(app, "config", None)
+        base = str(getattr(cfg, "ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
+        active = str(getattr(cfg, "ollama_model", "") or "").strip()
+        models = list_ollama_models(base)
+        return {
+            "ok": True,
+            "active": active,
+            "models": models,
+            "ollama_running": bool(models),
+        }
+
+    def set_local_model(self, model_name: str) -> dict[str, Any]:
+        clean = (model_name or "").strip()
+        if not clean:
+            return {"ok": False, "error": "Model name cannot be empty."}
+        app = self._ensure_app()
+        cfg = getattr(app, "config", None)
+        if cfg is not None:
+            cfg.ollama_model = clean
+        self._persist_config_key(app, "ollama_model", clean)
+        self._sync_initial_route(app)
+        threading.Thread(
+            target=self.prewarm_local_qwen,
+            args=("10m",),
+            name="ollama-model-prewarm",
+            daemon=True,
+        ).start()
+        if self._ws_hub is not None:
+            self._ws_hub.broadcast({"type": "route", "data": self.route_info})
+        return {"ok": True, "model": clean, "route_note": self._route_note}
 
     def _persist_routing_pref(self, app: Any, pref: str) -> None:
         self._persist_config_key(app, "routing_mode", pref)
@@ -2177,6 +2380,13 @@ class AgentBridgeRuntime:
             from open_skydive.main import build_app
 
             app = build_app()
+            _ensure_ollama_running(str(getattr(app.config, "ollama_base_url", "http://127.0.0.1:11434")))
+            picked, installed = auto_pick_ollama_model(
+                str(getattr(app.config, "ollama_base_url", "http://127.0.0.1:11434")),
+                str(getattr(app.config, "ollama_model", "") or ""),
+            )
+            if installed and picked and picked != app.config.ollama_model:
+                app.config.ollama_model = picked
             app.agent._on_event = self._on_event
             if self._live_cache is None and sys.platform == "win32":
                 self._live_cache = LiveScreenCache(shield=getattr(app, "shield", None))
@@ -2219,6 +2429,14 @@ class AgentBridgeRuntime:
     def stop_live_screen(self) -> None:
         if self._live_cache is not None:
             self._live_cache.stop()
+
+    def _record_chat_turn(self, user_text: str, assistant_text: str) -> None:
+        u = (user_text or "").strip()[:300]
+        a = (assistant_text or "").strip()[:300]
+        if not u or not a:
+            return
+        with self._cond:
+            self._chat_history.append((u, a))
 
     def _get_skill_memory(self) -> SkillMemory | None:
         if self._skill_memory is not None:
@@ -2477,6 +2695,9 @@ class AgentBridgeRuntime:
                 self._running = False
                 self._confirm = None
                 self._state = "idle" if evt.get("aborted") else "done"
+                done_goal = self._active_goal
+                if done_goal and not evt.get("aborted") and msg:
+                    self._chat_history.append((done_goal.strip()[:300], msg.strip()[:300]))
                 changed = True
             if changed:
                 self._bump_locked()
@@ -2731,6 +2952,26 @@ class AgentBridgeRuntime:
                 self._bump_locked()
             return {"ok": True, "run_id": rid, "instant_reply": msg, "route_mode": "direct"}
 
+        if _BATTERY_Q_RE.search(stripped) and not _DESKTOP_GOAL_RE.search(stripped):
+            batt_msg = _get_battery_status()
+            if batt_msg is not None:
+                with self._cond:
+                    self._run_id += 1
+                    rid = self._run_id
+                    self._active_goal = ""
+                    self._running = False
+                    self._state = "done"
+                    self._steps = [batt_msg]
+                    self._reply = batt_msg
+                    self._confirm = None
+                    self._done = True
+                    self._error = ""
+                    self._route_mode = "direct"
+                    self._route_note = ""
+                    self._chat_history.append((clean[:300], batt_msg[:300]))
+                    self._bump_locked()
+                return {"ok": True, "run_id": rid, "instant_reply": batt_msg, "route_mode": "direct"}
+
         app = self._ensure_app()
         t_direct0 = time.perf_counter()
         # Instant safe fast-path for unambiguous app/site/search/scroll/unmute/click commands.
@@ -2760,6 +3001,7 @@ class AgentBridgeRuntime:
                 self._error = ""
                 self._route_mode = "direct"
                 self._route_note = ""
+                self._chat_history.append((clean[:300], instant[:300]))
                 self._bump_locked()
             return {"ok": True, "run_id": rid, "instant_reply": instant, "route_mode": "direct"}
 
@@ -2890,6 +3132,17 @@ class AgentBridgeRuntime:
             self._done = False
             self._error = ""
             self._bump_locked()
+
+        # Auto-stop any stale running agent task so new commands never fail with "A task is already running."
+        agent_running_ev = getattr(app.agent, "_running", None)
+        if agent_running_ev is not None and hasattr(agent_running_ev, "is_set") and agent_running_ev.is_set():
+            try:
+                app.agent.stop()
+            except Exception:
+                pass
+            wait_deadline = time.monotonic() + 0.40
+            while agent_running_ev.is_set() and time.monotonic() < wait_deadline:
+                time.sleep(0.02)
 
         _speculative_focus(clean, app.driver, shield=getattr(app, "shield", None))
         if remembered_hint:
@@ -3252,6 +3505,14 @@ class AgentBridgeRuntime:
             web_context = format_snippets_for_prompt(snippets)
             sources = ", ".join(dict.fromkeys(s.get("source") or "Web" for s in snippets))
 
+        with self._cond:
+            recent_turns = list(self._chat_history)[-5:]
+        need_specs = bool(_PC_SPECS_Q_RE.search(text)) or (
+            bool(recent_turns) and bool(_PC_SPECS_Q_RE.search(recent_turns[-1][0]))
+        )
+        specs_note = f" User's actual Windows PC specs: {_get_pc_specs()}." if need_specs else ""
+        want_summary = bool(re.search(r"\b(?:summari[sz]e|summary|recap)\b", text, re.IGNORECASE))
+
         user_content = text
         if web_context:
             user_content = f"Question: {text}\n\n[Web results]\n{web_context}"
@@ -3272,6 +3533,7 @@ class AgentBridgeRuntime:
                     f"You are Pip, a concise, warm Windows desktop assistant running on {agy_model} via "
                     "the official Antigravity CLI (with local Qwen fallback on this PC). "
                     "Do NOT call any tools, shell commands, or file operations. Reply briefly in plain text."
+                    f"{specs_note}"
                 )
                 if web_context:
                     agy_sys += " Answer ONLY using the provided [Web results] snippets. Mention the source briefly."
@@ -3325,10 +3587,19 @@ class AgentBridgeRuntime:
                                 screen_handled = True
                     if not screen_handled:
                         sturns = getattr(agy, "session_turns", 0)
-                        if isinstance(sturns, int) and sturns > 0 and not web_context:
-                            agy_prompt = f"Reply briefly in plain text without tools:\n{user_content}"
+                        agy_user_content = user_content
+                        if recent_turns and (
+                            not isinstance(sturns, int)
+                            or sturns == 0
+                            or want_summary
+                            or re.search(r"\b(?:conversation|that|previous|earlier|chat)\b", text, re.IGNORECASE)
+                        ):
+                            hist_block = "\n".join(f"User: {u}\nPip: {a}" for u, a in recent_turns)
+                            agy_user_content = f"[Recent conversation]\n{hist_block}\n\n{user_content}"
+                        if isinstance(sturns, int) and sturns > 0 and not web_context and agy_user_content == user_content and not specs_note:
+                            agy_prompt = f"Reply briefly in plain text without tools:\n{agy_user_content}"
                         else:
-                            agy_prompt = f"{agy_sys}\n\n{user_content}"
+                            agy_prompt = f"{agy_sys}\n\n{agy_user_content}"
                         t_agy0 = time.perf_counter()
                         full_reply = agy.send_prompt(agy_prompt, on_token=_on_agy_token)
                         self._record_timing(
@@ -3342,6 +3613,7 @@ class AgentBridgeRuntime:
                     if cancel.is_set():
                         return
                     self._mark_online(True)
+                    final_agy_reply = ""
                     with self._cond:
                         if self._run_id == rid:
                             raw_answer = (full_reply or self._reply).strip()
@@ -3356,7 +3628,10 @@ class AgentBridgeRuntime:
                                 self._reply = f"{raw_answer} ({sources})"
                             else:
                                 self._reply = raw_answer
+                            final_agy_reply = self._reply
                             self._bump_locked()
+                    if final_agy_reply:
+                        self._record_chat_turn(text, final_agy_reply)
                     if not is_volatile and sources and raw_answer and mem is not None:
                         mem.save(goal=text, answer=raw_answer, source=sources, kind="fact")
                     return
@@ -3420,7 +3695,7 @@ class AgentBridgeRuntime:
             else:
                 fallback_mode, fallback_note = "local", "Antigravity CLI unavailable — Local Qwen"
 
-        sys_prompt = f"You are Pip on local {model}. Reply in 1-2 short plain-text sentences."
+        sys_prompt = f"You are Pip on local {model}. Reply in 1-2 short plain-text sentences.{specs_note}"
         if web_context:
             sys_prompt += " Use ONLY [Web results] snippets and cite source briefly."
 
@@ -3458,18 +3733,21 @@ class AgentBridgeRuntime:
                 self._route_note = active_note
                 self._bump_locked()
 
+        local_messages: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+        for u_prev, a_prev in recent_turns:
+            local_messages.append({"role": "user", "content": u_prev})
+            local_messages.append({"role": "assistant", "content": a_prev})
+        local_messages.append({"role": "user", "content": user_content})
+
         payload = {
             "model": model,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_content},
-            ],
+            "messages": local_messages,
             "stream": True,
             "think": False,
             "keep_alive": keep_alive,
             "options": {
                 "num_ctx": 1536 if web_context else 1024,
-                "num_predict": 140 if web_context else 80,
+                "num_predict": 140 if web_context else (120 if want_summary else 80),
                 "num_thread": 4,
                 "temperature": 0.3 if web_context else 0.4,
             },
@@ -3517,6 +3795,7 @@ class AgentBridgeRuntime:
                 }
             )
             raw_answer = ""
+            final_local_reply = ""
             with self._cond:
                 if self._run_id == rid:
                     raw_answer = self._reply.strip()
@@ -3527,7 +3806,10 @@ class AgentBridgeRuntime:
                         self._reply = "I'm here — how can I help?"
                     elif sources and sources.split(",")[0].strip().lower() not in raw_answer.lower():
                         self._reply = f"{raw_answer} ({sources})"
+                    final_local_reply = self._reply
                     self._bump_locked()
+            if final_local_reply:
+                self._record_chat_turn(text, final_local_reply)
             if not is_volatile and sources and raw_answer and mem is not None:
                 mem.save(goal=text, answer=raw_answer, source=sources, kind="fact")
         except Exception as exc:
@@ -3988,6 +4270,24 @@ class VoiceRuntime:
                 pass
         return {"ok": True}
 
+    def cancel_auto(self) -> dict[str, Any]:
+        with self._lock:
+            self._auto_hearing = False
+            self._auto_transcribing = False
+            self._auto_paused = True
+            self._auto_error = ""
+        if hasattr(self.stt, "cancel_auto_utterance"):
+            try:
+                self.stt.cancel_auto_utterance()
+            except Exception:
+                pass
+        elif hasattr(self.stt, "pause_auto_listen"):
+            try:
+                self.stt.pause_auto_listen()
+            except Exception:
+                pass
+        return {"ok": True, "paused": True}
+
     def resume_auto(self) -> dict[str, Any]:
         with self._lock:
             enabled = self._auto_enabled
@@ -4160,6 +4460,8 @@ def make_handler(
                 self._send_json(200, runtime.status())
             elif self.path.startswith("/tts/status"):
                 self._send_json(200, {"speaking": runtime.tts.speaking})
+            elif self.path.startswith("/models"):
+                self._send_json(200, bridge.list_local_models())
             elif self.path.startswith("/agent/status"):
                 self._send_json(200, bridge.status())
             elif self.path.startswith("/timings"):
@@ -4204,6 +4506,8 @@ def make_handler(
                 self._send_json(200, runtime.stop_auto())
             elif self.path.startswith("/mic/auto/pause"):
                 self._send_json(200, runtime.pause_auto())
+            elif self.path.startswith("/mic/auto/cancel"):
+                self._send_json(200, runtime.cancel_auto())
             elif self.path.startswith("/mic/auto/resume"):
                 res = runtime.resume_auto()
                 self._send_json(200 if res.get("ok") else 500, res)
@@ -4232,6 +4536,10 @@ def make_handler(
                 self._send_json(200, bridge.confirm(bool(body.get("allow", False))))
             elif self.path.startswith("/agent/resume"):
                 self._send_json(200, bridge.resume())
+            elif self.path.startswith("/model"):
+                body = self._read_json()
+                res = bridge.set_local_model(str(body.get("model") or ""))
+                self._send_json(200 if res.get("ok") else 400, res)
             elif self.path.startswith("/mode"):
                 body = self._read_json()
                 res = bridge.set_routing_mode(str(body.get("mode") or ""))
