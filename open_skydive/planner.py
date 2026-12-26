@@ -22,6 +22,11 @@ _VISUAL_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_WIN_SWITCH_HINT_RE = re.compile(
+    r"\b(?:switch|focus|minimize|maximize|close|open|launch|go\s+to|bring\s+up|show|alt\s*tab)\b",
+    re.IGNORECASE,
+)
+
 _CODE_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*\r?\n?(.*?)\r?\n?```\s*$",
     re.DOTALL | re.IGNORECASE,
@@ -356,21 +361,22 @@ def build_messages(
     ]
     if last_feedback:
         sections.append(f"Last feedback: {shield.redact_text(last_feedback)}")
-    try:
-        import sys
+    if len(obs.elements) < 3 or _WIN_SWITCH_HINT_RE.search(clean_goal):
+        try:
+            import sys
 
-        if sys.platform == "win32":
-            from open_skydive.driver import win32_uia
+            if sys.platform == "win32":
+                from open_skydive.driver import win32_uia
 
-            wins = win32_uia.list_desktop_windows(limit=5)
-            if wins:
-                summary = ", ".join(
-                    f"{shield.redact_text(w.process_name or '')}:{shield.redact_text(w.title[:24])}"
-                    for w in wins
-                )
-                sections.append(f"Open: {summary}")
-    except Exception:
-        pass
+                wins = win32_uia.list_desktop_windows(limit=5)
+                if wins:
+                    summary = ", ".join(
+                        f"{shield.redact_text(w.process_name or '')}:{shield.redact_text(w.title[:24])}"
+                        for w in wins
+                    )
+                    sections.append(f"Open: {summary}")
+        except Exception:
+            pass
     if obs.elements:
         sections.append(f"Elements ({len(obs.elements)}):\n{_format_elements(obs, shield)}")
     else:

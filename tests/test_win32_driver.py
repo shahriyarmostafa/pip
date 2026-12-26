@@ -142,6 +142,7 @@ def test_windows_driver_observe_skips_capture_when_not_requested():
         patch("open_skydive.driver.windows.win32_uia.get_active_window_info", return_value=fake_win),
         patch("open_skydive.driver.windows.win32_uia.extract_interactive_elements", return_value=[fake_el]),
         patch("open_skydive.driver.windows.win32_capture.capture_region_image") as mock_cap,
+        patch.object(driver, "_try_rust_observe", return_value=None),
     ):
         obs = driver.observe(include_screenshot=False)
 
@@ -309,6 +310,7 @@ def test_find_desktop_window_process_name_zero_width_and_observe_skips_overlay()
         patch("open_skydive.driver.windows.win32_ocr.extract_ocr_elements", return_value=[]),
         patch("open_skydive.driver.windows.win32_uia.minimize_window") as mock_min,
         patch("open_skydive.driver.windows.win32_uia.maximize_window") as mock_max,
+        patch.object(driver, "_try_rust_observe", return_value=None),
     ):
         obs = driver.observe(include_screenshot=False)
         assert obs.window == edge

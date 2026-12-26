@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import difflib
 import json
 import os
@@ -62,6 +62,7 @@ class LearnedSkill:
     kind: str = "action"
     hits: int = 1
     updated_at: float = 0.0
+    recipe: list[str] = field(default_factory=list)
 
 
 class SkillMemory:
@@ -120,6 +121,12 @@ class SkillMemory:
                 updated_at = float(item.get("updated_at", 0.0))
             except (TypeError, ValueError):
                 updated_at = 0.0
+            raw_recipe = item.get("recipe")
+            recipe = (
+                [str(s).strip()[:80] for s in raw_recipe if isinstance(s, str) and s.strip()][:5]
+                if isinstance(raw_recipe, list)
+                else []
+            )
             loaded[key] = LearnedSkill(
                 key=key,
                 goal=str(item.get("goal") or key)[:140],
@@ -130,6 +137,7 @@ class SkillMemory:
                 kind=kind,
                 hits=hits,
                 updated_at=updated_at,
+                recipe=recipe,
             )
         self._entries = loaded
 
@@ -220,6 +228,7 @@ class SkillMemory:
         answer: str = "",
         source: str = "",
         kind: str = "action",
+        recipe: list[str] | None = None,
     ) -> LearnedSkill | None:
         """Redact, validate, upsert, evict LRU if over cap, and persist atomically."""
         clean_goal = self._redact(goal)[:140]
@@ -231,7 +240,10 @@ class SkillMemory:
         clean_hint = self._redact(hint)[:180]
         clean_answer = self._redact(answer)[:280]
         clean_source = self._redact(source)[:60]
-        if not (valid_uri or clean_hint or clean_answer):
+        clean_recipe = [
+            s for s in (self._redact(str(step))[:80] for step in (recipe or [])) if s
+        ][:5]
+        if not (valid_uri or clean_hint or clean_answer or clean_recipe):
             return None
         clean_kind = kind if kind in ("action", "fact") else "action"
 
@@ -248,6 +260,7 @@ class SkillMemory:
                 kind=clean_kind,
                 hits=hits,
                 updated_at=time.time(),
+                recipe=clean_recipe,
             )
             self._entries[key] = entry
             self._persist_locked()

@@ -69,6 +69,34 @@ def _describe_guide_action(action: Action, elements: list[Any]) -> str:
     return f"Click {target}"
 
 
+_SAFE_DISTILL_URI_RE = re.compile(
+    r"^(?:ms-settings:[a-z0-9-]+|https://[a-z0-9.-]+(?:/[^\s]*)?)$",
+    re.IGNORECASE,
+)
+
+
+def _recipe_step(action: Action, elements: list[Any]) -> str:
+    """Format one executed action into a compact reusable distilled recipe step."""
+    label = ""
+    if action.target_id is not None:
+        for el in elements:
+            if getattr(el, "id", None) == action.target_id:
+                label = (getattr(el, "name", "") or "").strip()[:36]
+                break
+    if action.type in ("click", "double_click", "right_click"):
+        return f'{action.type} "{label}"' if label else (f"{action.type} #{action.target_id}" if action.target_id is not None else action.type)
+    if action.type == "type":
+        txt = (action.text or "").replace("\n", " ")[:36]
+        return f'type "{txt}" in "{label}"' if label else f'type "{txt}"'
+    if action.type == "hotkey":
+        return f"key {'+'.join(action.keys or [])}"
+    if action.type == "open_app":
+        return f'open "{(action.app or "").strip()[:60]}"'
+    if action.type == "scroll":
+        return f"scroll {action.direction or 'down'}"
+    return action.type
+
+
 def _is_hex64(val: str) -> bool:
     if len(val) != 16:
         return False
@@ -318,6 +346,8 @@ class AgentController:
         vision_calls_used: int,
         override_budget: bool,
         executed_summary: list[str],
+        executed_recipe: list[str] | None = None,
+        executed_uris: list[str] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Stream 1-line commands from the router and execute each line the moment \\n arrives."""
         messages = build_stream_line_messages(
@@ -448,6 +478,12 @@ class AgentController:
                     first_action_ms = (time.perf_counter() - t_mod0) * 1000.0
                 batch_types.append(action.type)
                 executed_summary.append(action.type)
+                if executed_recipe is not None and len(executed_recipe) < 5:
+                    executed_recipe.append(_recipe_step(action, obs.elements))
+                if executed_uris is not None and action.type == "open_app":
+                    raw_u = (action.app or "").strip()
+                    if raw_u and _SAFE_DISTILL_URI_RE.match(raw_u):
+                        executed_uris.append(raw_u)
                 self.audit.record(
                     {
                         "event": "action_executed",
@@ -528,7 +564,7 @@ class AgentController:
             return "empty", state
         return "continue", state
 
-    def run_goal(self, goal: str, override_budget: bool = False) -> None:
+    def run_goal(self, goal: str, override_budget: bool = False, learned_hint: str = "") -> None:
         """Start goal execution on a daemon worker thread."""
         with self._lock:
             if self._running.is_set():
@@ -542,7 +578,7 @@ class AgentController:
         try:
             self._worker = threading.Thread(
                 target=self.run_goal_sync,
-                args=(goal, override_budget),
+                args=(goal, override_budget, learned_hint),
                 name="open-skydive-agent",
                 daemon=True,
             )
@@ -551,7 +587,7 @@ class AgentController:
             self._running.clear()
             raise
 
-    def run_goal_sync(self, goal: str, override_budget: bool = False) -> None:
+    def run_goal_sync(self, goal: str, override_budget: bool = False, learned_hint: str = "") -> None:
         """Execute a goal synchronously with task-scoped kill switch, guardrails, and budget caps."""
         clean_goal = (goal or "").strip()
         if not clean_goal:
@@ -579,10 +615,12 @@ class AgentController:
             no_effect_retries = 0
             stagnant_calls = 0
             last_batch_sig: tuple[tuple[str, int | None], ...] | None = None
-            last_feedback = ""
+            last_feedback = f"Learned tip: {learned_hint.strip()}" if (learned_hint or "").strip() else ""
             last_batch_no_change = False
             approved_elevated_hwnd: int | None = None
             executed_summary: list[str] = []
+            executed_recipe: list[str] = []
+            executed_uris: list[str] = []
 
             while calls_used < self.config.max_calls_per_task:
                 abort_reason = self._check_abort()
@@ -690,6 +728,8 @@ class AgentController:
                             vision_calls_used=vision_calls_used,
                             override_budget=override_budget,
                             executed_summary=executed_summary,
+                            executed_recipe=executed_recipe,
+                            executed_uris=executed_uris,
                         )
                     except BudgetExceededError as exc:
                         count, limit = self._budget_snapshot()
@@ -734,7 +774,17 @@ class AgentController:
                         self._record_turn(clean_goal, msg)
                         self.audit.record({"event": "task_done", "message": msg, "model": sinfo["model_id"], "calls": calls_used})
                         self._set_state(HudState.DONE)
-                        self._emit({"type": "done", "message": msg, "model": sinfo["model_id"], "count": sinfo["count"], "limit": sinfo["limit"]})
+                        self._emit(
+                            {
+                                "type": "done",
+                                "message": msg,
+                                "model": sinfo["model_id"],
+                                "count": sinfo["count"],
+                                "limit": sinfo["limit"],
+                                "recipe": executed_recipe[:5],
+                                "safe_uri": executed_uris[-1] if executed_uris else "",
+                            }
+                        )
                         return
                     if outcome == "mismatch":
                         self.audit.record({"event": "accidental_action_blocked", "reason": sinfo["mismatch"], "model": sinfo["model_id"]})
@@ -1039,6 +1089,12 @@ class AgentController:
                     ran_action = True
                     executed_summary.append(action.type)
                     batch_executed_types.append(action.type)
+                    if len(executed_recipe) < 5:
+                        executed_recipe.append(_recipe_step(action, obs.elements))
+                    if action.type == "open_app":
+                        raw_u = (action.app or "").strip()
+                        if raw_u and _SAFE_DISTILL_URI_RE.match(raw_u):
+                            executed_uris.append(raw_u)
                     self.audit.record(
                         {
                             "event": "action_executed",
@@ -1210,7 +1266,17 @@ class AgentController:
                     self._record_turn(clean_goal, msg)
                     self.audit.record({"event": "task_done", "message": msg, "model": model_id, "calls": calls_used})
                     self._set_state(HudState.DONE)
-                    self._emit({"type": "done", "message": msg, "model": model_id, "count": count, "limit": limit})
+                    self._emit(
+                        {
+                            "type": "done",
+                            "message": msg,
+                            "model": model_id,
+                            "count": count,
+                            "limit": limit,
+                            "recipe": executed_recipe[:5],
+                            "safe_uri": executed_uris[-1] if executed_uris else "",
+                        }
+                    )
                     return
 
                 _emit_turn_timing()

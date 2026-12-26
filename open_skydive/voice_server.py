@@ -194,6 +194,7 @@ _DESKTOP_GOAL_RE = re.compile(
     r"mute|unmute|tab|window|screen|desktop|button|link|menu|search|go\s+to|navigate|visit|folder|"
     r"file|app|browser|chrome|edge|youtube|spotify|whatsapp|discord|notepad|screenshot|copy|paste|"
     r"save|undo|submit|select|next\s+song|next\s+track|previous\s+song|prev\s+track|skip\s+song|"
+    r"export|install|record|render|zoom|rename|reply|download|send|post|comment|"
     r"refresh|reload|go\s+back|louder|quieter|enable|disable|turn\s+on|turn\s+off|pair|connect|disconnect|toggle)\b",
     re.IGNORECASE,
 )
@@ -2448,6 +2449,29 @@ class AgentBridgeRuntime:
                         daemon=True,
                     ).start()
                     return
+                # 1-Shot Helium -> Local Skill Distillation: save successful Antigravity recipes locally.
+                if (
+                    not evt.get("aborted")
+                    and not evt.get("ask_user")
+                    and str(evt.get("model") or "").startswith("antigravity/")
+                    and self._active_goal
+                    and _is_desktop_goal(self._active_goal)
+                ):
+                    raw_recipe = evt.get("recipe")
+                    recipe = [str(s).strip() for s in raw_recipe if isinstance(s, str) and s.strip()][:5] if isinstance(raw_recipe, list) else []
+                    safe_uri = str(evt.get("safe_uri") or "").strip()
+                    if recipe or (safe_uri and _SAFE_LEARN_URI_RE.match(safe_uri)):
+                        mem_d = self._get_skill_memory()
+                        if mem_d is not None:
+                            mem_d.save(
+                                goal=self._active_goal,
+                                safe_uri=safe_uri if (safe_uri and _SAFE_LEARN_URI_RE.match(safe_uri)) else "",
+                                hint=" -> ".join(recipe),
+                                answer=msg[:160],
+                                source="helium-distilled",
+                                kind="action",
+                                recipe=recipe,
+                            )
                 self._reply = msg
                 self._done = True
                 self._running = False
@@ -2801,8 +2825,8 @@ class AgentBridgeRuntime:
                         return {"ok": True, "run_id": rid, "instant_reply": reply_mem, "route_mode": "direct"}
                     except Exception:
                         pass
-                elif skill.hint and len(_split_multi_steps(clean)) < 2:
-                    remembered_hint = skill.hint
+                elif (skill.hint or skill.recipe) and len(_split_multi_steps(clean)) < 2:
+                    remembered_hint = skill.hint or " -> ".join(skill.recipe)
 
         if not _is_desktop_goal(clean):
             provider = str(getattr(app.config, "llm_provider", "ollama") or "ollama").strip().lower()
@@ -2867,9 +2891,14 @@ class AgentBridgeRuntime:
             self._error = ""
             self._bump_locked()
 
-        goal_to_run = f"{clean} (Hint: {remembered_hint})" if remembered_hint else clean
         _speculative_focus(clean, app.driver, shield=getattr(app, "shield", None))
-        app.agent.run_goal(goal_to_run)
+        if remembered_hint:
+            try:
+                app.agent.run_goal(clean, learned_hint=remembered_hint)
+            except TypeError:
+                app.agent.run_goal(f"{clean} (Hint: {remembered_hint})")
+        else:
+            app.agent.run_goal(clean)
         return {"ok": True, "run_id": rid, "instant_reply": None}
 
     def _try_search_and_learn(self, rid: int, goal: str, fail_reason: str, app: Any) -> None:
@@ -3439,7 +3468,7 @@ class AgentBridgeRuntime:
             "think": False,
             "keep_alive": keep_alive,
             "options": {
-                "num_ctx": 1536 if web_context else 512,
+                "num_ctx": 1536 if web_context else 1024,
                 "num_predict": 140 if web_context else 80,
                 "num_thread": 4,
                 "temperature": 0.3 if web_context else 0.4,

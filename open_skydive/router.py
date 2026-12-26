@@ -234,6 +234,29 @@ _COMPLEX_VISUAL_RE = re.compile(
 )
 
 
+_FAILURE_FEEDBACK_RE = re.compile(
+    r"\b(?:no\s+visible\s+change|blocked\s+accidental|invalid|not\s+in\s+current\s+observation|no\s+valid\s+command|retrying|failed)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_use_helium_in_smart(
+    vision: bool,
+    user_text: str,
+    goal_text: str,
+    ollama_model: str = "",
+) -> bool:
+    """Route Smart mode local-first for fine-tuned pip-brain; keep conservative escalation for stock Qwen."""
+    if vision or _COMPLEX_VISUAL_RE.search(goal_text or ""):
+        return True
+    if "pip-brain" in (ollama_model or "").lower():
+        if "Last feedback:" in (user_text or "") and _FAILURE_FEEDBACK_RE.search(user_text):
+            return True
+        return bool(_COMPLEX_REASONING_RE.search(goal_text or ""))
+    has_feedback = "Last feedback:" in (user_text or "")
+    return bool(has_feedback or is_complex_prompt(goal_text))
+
+
 def is_complex_prompt(text: str) -> bool:
     """Return True when a prompt benefits from Antigravity Helium over fast local Qwen."""
     clean = (text or "").strip()
@@ -291,8 +314,11 @@ def _strip_images_from_messages(messages: list[dict[str, Any]]) -> list[dict[str
     return cleaned
 
 
+_LOCAL_COORD_RE = re.compile(r" @\(\d+,\d+\)")
+
+
 def _trim_elements_for_local(messages: list[dict[str, Any]], max_elements: int = 16) -> list[dict[str, Any]]:
-    """Trim the Elements (N): list in the last user message so local Qwen stays fast on CPU."""
+    """Trim Elements (N): and drop redundant @(x,y) coords so local Ollama stays snappy on GPU/CPU."""
     trimmed: list[dict[str, Any]] = []
     for msg in messages:
         if str(msg.get("role") or "").strip().lower() != "user" or not isinstance(msg.get("content"), str):
@@ -311,10 +337,10 @@ def _trim_elements_for_local(messages: list[dict[str, Any]], max_elements: int =
         prefix = text[:idx]
         lines = text[head_end + 1 :].splitlines()
         el_lines = [ln for ln in lines if ln.startswith("[")]
-        if len(el_lines) <= max_elements:
+        if not el_lines:
             trimmed.append(msg)
             continue
-        kept = el_lines[:max_elements]
+        kept = [_LOCAL_COORD_RE.sub("", ln) for ln in el_lines[:max_elements]]
         new_content = f"{prefix}Elements ({len(kept)}):\n" + "\n".join(kept)
         trimmed.append({**msg, "content": new_content})
     return trimmed
@@ -709,10 +735,10 @@ class OpenRouterClient:
             online = bool(conn.cached_online() if hasattr(conn, "cached_online") else conn.is_online())
             user_text = _extract_last_user_text(messages)
             goal_text = _extract_goal_line(user_text)
-            has_feedback = "Last feedback:" in user_text
-            if pref == "smart" and not (vision or has_feedback or is_complex_prompt(goal_text)):
+            ollama_model = str(getattr(self._config, "ollama_model", "") or "")
+            if pref == "smart" and not _should_use_helium_in_smart(vision, user_text, goal_text, ollama_model):
                 self.last_route_mode = "local"
-                self.last_route_reason = "Smart · Local Qwen"
+                self.last_route_reason = "Smart · pip-brain" if "pip-brain" in ollama_model.lower() else "Smart · Local Qwen"
                 return self._chat_ollama_stream_lines(_strip_images_from_messages(messages), False, on_line=on_line, keep_alive="30m")
 
             if online and agy is not None and agy.available() and hasattr(agy, "stream_desktop_lines"):
@@ -835,11 +861,11 @@ class OpenRouterClient:
         if pref == "smart":
             user_text = _extract_last_user_text(messages)
             goal_text = _extract_goal_line(user_text)
-            has_feedback = "Last feedback:" in user_text
-            use_helium = bool(vision or has_feedback or is_complex_prompt(goal_text))
+            ollama_model = str(getattr(self._config, "ollama_model", "") or "")
+            use_helium = _should_use_helium_in_smart(vision, user_text, goal_text, ollama_model)
             if not use_helium:
                 self.last_route_mode = "local"
-                self.last_route_reason = "Smart · Local Qwen"
+                self.last_route_reason = "Smart · pip-brain" if "pip-brain" in ollama_model.lower() else "Smart · Local Qwen"
                 return self._chat_ollama(_strip_images_from_messages(messages), False, keep_alive="30m")
             if not online:
                 self.last_route_mode = "offline"

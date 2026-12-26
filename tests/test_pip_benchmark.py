@@ -950,3 +950,73 @@ def test_agent_preview_and_guide_mode_skips_execute(tmp_path: Path) -> None:
     drv.preview_action.assert_called_once()
     drv.execute.assert_not_called()
     assert any(e.get("type") == "guide" and "Play" in str(e.get("message") or "") for e in events)
+
+
+def test_local_first_smart_routing_for_pip_brain() -> None:
+    from open_skydive.router import _should_use_helium_in_smart
+
+    # pip-brain stays local on multi-step desktop chains and normal progress feedback.
+    assert _should_use_helium_in_smart(False, "Goal: click Export As and then press enter", "click Export As and then press enter", "pip-brain") is False
+    assert _should_use_helium_in_smart(False, "Goal: save file\nLast feedback: Executed click.", "save file", "pip-brain") is False
+    assert _should_use_helium_in_smart(False, "Goal: click Export\nLast feedback: Learned tip: click \"File\" -> click \"Export\"", "click Export", "pip-brain") is False
+    # pip-brain still escalates to Helium for vision, failure feedback, or deep reasoning.
+    assert _should_use_helium_in_smart(True, "Goal: click icon", "click icon", "pip-brain") is True
+    assert _should_use_helium_in_smart(False, "Goal: click Export\nLast feedback: Action produced NO visible change", "click Export", "pip-brain") is True
+    assert _should_use_helium_in_smart(False, "Goal: compare BFS and DFS in detail", "compare BFS and DFS in detail", "pip-brain") is True
+    # Stock Qwen preserves existing conservative escalation behavior.
+    assert _should_use_helium_in_smart(False, "Goal: click Export As and then press enter", "click Export As and then press enter", "qwen2.5:1.5b") is True
+    assert _should_use_helium_in_smart(False, "Goal: save\nLast feedback: Executed click.", "save", "qwen2.5:1.5b") is True
+
+
+def test_helium_one_shot_skill_distillation_and_replay(tmp_path: Path) -> None:
+    from open_skydive.skill_memory import SkillMemory
+    from open_skydive.voice_server import AgentBridgeRuntime
+
+    # 1. SkillMemory persists recipe list cleanly
+    mem_path = tmp_path / "skills.json"
+    mem = SkillMemory(mem_path)
+    saved = mem.save(
+        goal="export image in GIMP",
+        hint='click "File" -> click "Export As"',
+        recipe=['click "File"', 'click "Export As"'],
+        source="helium-distilled",
+        kind="action",
+    )
+    assert saved is not None and saved.recipe == ['click "File"', 'click "Export As"']
+    reloaded = SkillMemory(mem_path).lookup("export image in GIMP", kind="action")
+    assert reloaded is not None and reloaded.recipe == ['click "File"', 'click "Export As"']
+
+    # 2. AgentBridgeRuntime auto-distills Helium done event and injects learned_hint locally next run
+    cfg = AppConfig(llm_provider="antigravity", routing_mode="smart", ollama_model="pip-brain")
+    fake_agent = MagicMock()
+    fake_app = SimpleNamespace(
+        config=cfg,
+        state_dir=tmp_path,
+        shield=None,
+        driver=MagicMock(),
+        agent=fake_agent,
+        router=SimpleNamespace(last_route_mode="antigravity", last_route_reason=""),
+        antigravity=MagicMock(available=lambda: True, model="gemini-helium-low"),
+    )
+    bridge = AgentBridgeRuntime(app_container=fake_app)
+    bridge._run_id = 5
+    bridge._active_goal = "export image in Photopea"
+    bridge._running = True
+    bridge._on_event(
+        {
+            "type": "done",
+            "message": "Exported",
+            "model": "antigravity/gemini-helium-low",
+            "recipe": ['click "File"', 'click "Export As"'],
+            "safe_uri": "",
+        }
+    )
+    distilled = bridge._get_skill_memory().lookup("export image in Photopea", kind="action")
+    assert distilled is not None and distilled.source == "helium-distilled"
+    assert distilled.recipe == ['click "File"', 'click "Export As"']
+
+    bridge.run("export image in Photopea")
+    fake_agent.run_goal.assert_called_once_with(
+        "export image in Photopea",
+        learned_hint='click "File" -> click "Export As"',
+    )
