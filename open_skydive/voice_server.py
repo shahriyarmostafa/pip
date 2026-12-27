@@ -4001,9 +4001,11 @@ class AgentBridgeRuntime:
             return self._status_locked()
 
     def stop(self) -> dict[str, Any]:
-        app = self._ensure_app()
         self._chat_cancel.set()
         self._queue_cancel.set()
+        app = self._app
+        if app is None:
+            return {"ok": True}
         app.agent.stop()
         overlay = getattr(app, "overlay", None)
         if overlay is not None and hasattr(overlay, "fade_out"):
@@ -4263,6 +4265,32 @@ class VoiceRuntime:
                     self.stt._chunks = []
                     self.stt._level = 0.0
         return {"ok": True}
+
+    def list_devices(self) -> dict[str, Any]:
+        devices: list[dict[str, Any]] = []
+        if hasattr(self.stt, "list_input_devices"):
+            try:
+                devices = list(self.stt.list_input_devices())
+            except Exception:
+                devices = []
+        if not devices:
+            devices = [{"index": None, "name": "System Default", "samplerate": 16000, "channels": 1}]
+        return {
+            "ok": True,
+            "active": getattr(self.stt, "_device_index", None),
+            "devices": devices,
+            "stt_available": bool(self.stt.available()),
+        }
+
+    def set_device(self, device_index: int | None) -> dict[str, Any]:
+        if hasattr(self.stt, "configure"):
+            self.stt.configure(device_index=device_index)
+        with self._lock:
+            was_auto = self._auto_enabled
+        if was_auto:
+            self.stop_auto()
+            self.start_auto()
+        return {"ok": True, "active": device_index}
 
     def auto_status(self) -> dict[str, Any]:
         with self._lock:
@@ -4673,6 +4701,8 @@ def make_handler(
                 finally:
                     ws_hub.remove(sock)
                 return
+            elif self.path.startswith("/mic/devices"):
+                self._send_json(200, runtime.list_devices())
             elif self.path.startswith("/mic/auto/status"):
                 self._send_json(200, runtime.auto_status())
             elif self.path.startswith("/mic/status"):
@@ -4727,6 +4757,23 @@ def make_handler(
                 self._send_json(200, runtime.stop_auto())
             elif self.path.startswith("/mic/auto/pause"):
                 self._send_json(200, runtime.pause_auto())
+            elif self.path.startswith("/mic/device"):
+                body = self._read_json()
+                raw_idx = body.get("device_index")
+                if raw_idx is None or raw_idx == "":
+                    idx: int | None = None
+                else:
+                    try:
+                        idx = int(raw_idx)
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "Invalid device_index"})
+                        return
+                res = runtime.set_device(idx)
+                try:
+                    bridge._persist_config_key(bridge._ensure_app(), "mic_device_index", idx)
+                except Exception:
+                    pass
+                self._send_json(200 if res.get("ok") else 400, res)
             elif self.path.startswith("/mic/auto/cancel"):
                 self._send_json(200, runtime.cancel_auto())
             elif self.path.startswith("/mic/auto/resume"):

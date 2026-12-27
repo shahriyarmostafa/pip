@@ -29,6 +29,40 @@ jobs:
       - name: Build bundled pip-sidecar.exe
         run: python scripts/build_sidecar.py
 
+      - name: Smoke test pip-sidecar.exe
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path 'companion-island/src-tauri/sidecar/pip-sidecar.exe'
+          $proc = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
+          $ok = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try {
+              $h = Invoke-RestMethod 'http://127.0.0.1:17420/health' -TimeoutSec 2
+              if ($h.ok -eq $true) { $ok = $true; break }
+            } catch {
+              Start-Sleep -Milliseconds 500
+            }
+          }
+          if (-not $ok) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw 'pip-sidecar.exe failed to respond on /health within 30s!'
+          }
+          $h = Invoke-RestMethod 'http://127.0.0.1:17420/health' -TimeoutSec 5
+          $b = Invoke-RestMethod 'http://127.0.0.1:17420/brains' -TimeoutSec 5
+          $m = Invoke-RestMethod 'http://127.0.0.1:17420/models' -TimeoutSec 5
+          $d = Invoke-RestMethod 'http://127.0.0.1:17420/mic/devices' -TimeoutSec 5
+          Write-Output ('HEALTH: ' + ($h | ConvertTo-Json -Compress))
+          Write-Output ('BRAINS: ' + ($b.brains.id -join ','))
+          Write-Output ('MODELS_OK: ' + $m.ok)
+          Write-Output ('MIC_OK: ' + $d.ok + ' STT=' + $d.stt_available)
+          if ($h.stt -ne $true) { throw 'Expected stt=true in bundled sidecar!' }
+          if ($b.brains.Count -ne 3) { throw 'Expected 3 Pip Brains (v1, v2, v3)!' }
+          if ($m.ok -ne $true) { throw 'Expected /models ok=true!' }
+          if ($d.ok -ne $true) { throw 'Expected /mic/devices ok=true!' }
+          try { Invoke-RestMethod -Method Post 'http://127.0.0.1:17420/shutdown' -TimeoutSec 2 | Out-Null } catch {}
+          Start-Sleep -Seconds 1
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:

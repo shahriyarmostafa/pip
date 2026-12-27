@@ -1290,3 +1290,44 @@ def test_list_and_validate_pip_brains(tmp_path: Path) -> None:
     bad = bridge.install_pip_brain("v99")
     assert bad["ok"] is False
 
+
+def test_voice_runtime_list_and_set_device() -> None:
+    from open_skydive.voice_server import VoiceRuntime
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeSTT:
+        def __init__(self) -> None:
+            self._device_index = None
+
+        def available(self) -> bool:
+            return True
+
+        def list_input_devices(self) -> list[dict[str, object]]:
+            return [
+                {"index": None, "name": "System Default", "samplerate": 16000, "channels": 1},
+                {"index": 2, "name": "USB Mic (MME)", "samplerate": 48000, "channels": 1},
+            ]
+
+        def configure(self, **kw) -> None:
+            calls.append(kw)
+            self._device_index = kw.get("device_index")
+
+        def start_auto_listen(self, **_kw) -> None:
+            return None
+
+        def stop_auto_listen(self) -> None:
+            return None
+
+    rt = VoiceRuntime(stt=_FakeSTT())
+    listed = rt.list_devices()
+    assert listed["ok"] is True
+    assert listed["stt_available"] is True
+    assert len(listed["devices"]) == 2
+    assert listed["devices"][1]["index"] == 2
+
+    res = rt.set_device(2)
+    assert res == {"ok": True, "active": 2}
+    assert calls == [{"device_index": 2}]
+    assert rt.list_devices()["active"] == 2
+

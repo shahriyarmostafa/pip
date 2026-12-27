@@ -188,6 +188,10 @@ function SettingsView({
   isOnline: boolean;
   routeMode: Controller['routeMode'];
 }) {
+  const [sidecarReady, setSidecarReady] = useState(false);
+  const [mics, setMics] = useState<Array<{ index: number | null; name: string }>>([]);
+  const [activeMic, setActiveMic] = useState<number | null>(null);
+  const [sttAvailable, setSttAvailable] = useState(true);
   const [localModels, setLocalModels] = useState<string[]>([]);
   const [activeLocal, setActiveLocal] = useState('');
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -200,31 +204,56 @@ function SettingsView({
   });
 
   const refreshBrains = () => {
-    fetch(`${SIDE_CAR_URL}/brains`, { signal: AbortSignal.timeout(2500) })
+    fetch(`${SIDE_CAR_URL}/brains`, { signal: AbortSignal.timeout(4000) })
       .then(r => r.json())
       .then((d: { brains?: typeof brains; download?: typeof brainDl }) => {
+        setSidecarReady(true);
         if (Array.isArray(d.brains)) setBrains(d.brains);
         if (d.download) setBrainDl(d.download);
       })
       .catch(() => {});
   };
 
+  const refreshMics = () => {
+    fetch(`${SIDE_CAR_URL}/mic/devices`, { signal: AbortSignal.timeout(4000) })
+      .then(r => r.json())
+      .then((d: { active?: number | null; devices?: Array<{ index: number | null; name: string }>; stt_available?: boolean }) => {
+        setSidecarReady(true);
+        if (Array.isArray(d.devices)) setMics(d.devices);
+        setActiveMic(d.active ?? null);
+        if (typeof d.stt_available === 'boolean') setSttAvailable(d.stt_available);
+      })
+      .catch(() => {});
+  };
+
   const refreshModels = () => {
     setModelsLoading(true);
-    fetch(`${SIDE_CAR_URL}/models`, { signal: AbortSignal.timeout(2500) })
+    fetch(`${SIDE_CAR_URL}/models`, { signal: AbortSignal.timeout(4000) })
       .then(r => r.json())
       .then((d: { active?: string; models?: string[] }) => {
+        setSidecarReady(true);
         if (Array.isArray(d.models)) setLocalModels(d.models);
         if (d.active) setActiveLocal(d.active);
       })
       .catch(() => {})
       .finally(() => setModelsLoading(false));
+  };
+
+  const refreshAll = () => {
+    refreshModels();
     refreshBrains();
+    refreshMics();
   };
 
   useEffect(() => {
-    if (s.backend === 'skydive') refreshModels();
+    if (s.backend === 'skydive') refreshAll();
   }, [s.backend]);
+
+  useEffect(() => {
+    if (s.backend !== 'skydive' || sidecarReady) return;
+    const id = window.setInterval(refreshAll, 2000);
+    return () => clearInterval(id);
+  }, [s.backend, sidecarReady]);
 
   useEffect(() => {
     if (s.backend !== 'skydive' || !brainDl.active) return;
@@ -234,6 +263,16 @@ function SettingsView({
     }, 1000);
     return () => clearInterval(id);
   }, [s.backend, brainDl.active]);
+
+  const pickMic = (rawVal: string) => {
+    const idx = rawVal === '' ? null : Number(rawVal);
+    setActiveMic(Number.isNaN(idx as number) ? null : idx);
+    fetch(`${SIDE_CAR_URL}/mic/device`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_index: Number.isNaN(idx as number) ? null : idx }),
+    }).catch(() => {});
+  };
 
   const installBrain = (brainId: string) => {
     setBrainDl({ active: true, id: brainId, stage: 'downloading', percent: 0, error: '' });
@@ -346,6 +385,29 @@ function SettingsView({
       )}
       {(s.backend === 'ollama' || s.backend === 'skydive') && <>
         <label className="row"><span>Address</span><input value={s.url} onChange={e => set({ url: e.target.value })} /></label>
+        {s.backend === 'skydive' && (
+          <>
+            <label className="row">
+              <span>Microphone</span>
+              <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <select
+                  value={activeMic === null ? '' : String(activeMic)}
+                  onChange={e => pickMic(e.target.value)}
+                >
+                  {(mics.length > 0 ? mics : [{ index: null, name: 'System Default' }]).map(d => (
+                    <option key={d.index === null ? 'default' : String(d.index)} value={d.index === null ? '' : String(d.index)}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+                <button type="button" onClick={refreshMics} title="Refresh microphones">↻</button>
+              </span>
+            </label>
+            {sidecarReady && !sttAvailable && (
+              <small className="hint">Voice STT backend unavailable in this build — check sidecar.log.</small>
+            )}
+          </>
+        )}
         {s.backend === 'skydive' && localModels.length > 0 ? (
           <label className="row">
             <span>Local model</span>
@@ -353,71 +415,103 @@ function SettingsView({
               <select value={activeLocal || s.model || localModels[0]} onChange={e => pickLocalModel(e.target.value)}>
                 {localModels.map(m => <option key={m} value={m}>{m}</option>)}
               </select>
-              <button type="button" onClick={refreshModels} disabled={modelsLoading} title="Refresh installed Ollama models">↻</button>
+              <button type="button" onClick={refreshAll} disabled={modelsLoading} title="Refresh installed Ollama models">↻</button>
             </span>
           </label>
         ) : (
           <>
-            <label className="row"><span>Model</span><input value={s.model} placeholder="Auto-detect Ollama model" onChange={e => set({ model: e.target.value })} /></label>
+            <label className="row">
+              <span>{s.backend === 'skydive' ? 'Local model' : 'Model'}</span>
+              <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input
+                  value={s.model}
+                  placeholder={s.backend === 'skydive' ? 'No Ollama models found' : 'Auto-detect Ollama model'}
+                  onChange={e => set({ model: e.target.value })}
+                />
+                {s.backend === 'skydive' && (
+                  <button type="button" onClick={refreshAll} disabled={modelsLoading} title="Refresh installed Ollama models">↻</button>
+                )}
+              </span>
+            </label>
             {s.backend === 'skydive' && (
-              <small className="hint">Start Ollama &amp; pull a model (e.g. <code>ollama pull qwen2.5:3b</code>), then reopen Settings.</small>
+              <small className="hint">Start Ollama &amp; run <code>ollama pull qwen2.5:3b</code>, then click ↻.</small>
             )}
           </>
         )}
-        {s.backend === 'skydive' && brains.length > 0 && (
+        {s.backend === 'skydive' && (
           <div className="seg-group" style={{ marginTop: 6 }}>
             <div className="seg-head">
               <span>Optional Pip Brains</span>
               <small>v1 / v2 / v3</small>
             </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {brains.map(b => {
-                const isDl = brainDl.active && brainDl.id === b.id;
-                const isErr = !brainDl.active && brainDl.stage === 'error' && brainDl.id === b.id;
-                return (
-                  <div
-                    key={b.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      padding: '6px 8px',
-                      borderRadius: 8,
-                      background: 'var(--raised)',
-                      border: '1px solid var(--line)',
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12, fontWeight: 600 }}>
-                        {b.label} <span style={{ color: 'var(--dim)', fontWeight: 400 }}>· {b.size_label}</span>
+            {brains.length === 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  padding: '6px 8px',
+                  borderRadius: 8,
+                  background: 'var(--raised)',
+                  border: '1px solid var(--line)',
+                }}
+              >
+                <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                  {sidecarReady ? 'No Pip Brains metadata loaded.' : 'Starting Pip engine…'}
+                </span>
+                <button type="button" onClick={refreshAll} style={{ fontSize: 11, padding: '3px 8px' }}>Retry</button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {brains.map(b => {
+                  const isDl = brainDl.active && brainDl.id === b.id;
+                  const isErr = !brainDl.active && brainDl.stage === 'error' && brainDl.id === b.id;
+                  return (
+                    <div
+                      key={b.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '6px 8px',
+                        borderRadius: 8,
+                        background: 'var(--raised)',
+                        border: '1px solid var(--line)',
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600 }}>
+                          {b.label} <span style={{ color: 'var(--dim)', fontWeight: 400 }}>· {b.size_label}</span>
+                        </div>
+                        <div style={{ fontSize: 11, color: isErr ? '#f87171' : 'var(--dim)' }}>
+                          {isDl
+                            ? (brainDl.stage === 'installing' ? 'Installing in Ollama…' : `Downloading ${brainDl.percent}%…`)
+                            : isErr
+                              ? brainDl.error
+                              : b.desc}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 11, color: isErr ? '#f87171' : 'var(--dim)' }}>
-                        {isDl
-                          ? (brainDl.stage === 'installing' ? 'Installing in Ollama…' : `Downloading ${brainDl.percent}%…`)
-                          : isErr
-                            ? brainDl.error
-                            : b.desc}
-                      </div>
+                      {b.installed ? (
+                        b.active
+                          ? <span style={{ fontSize: 11, color: 'var(--accent)', fontWeight: 600 }}>Active</span>
+                          : <button type="button" onClick={() => pickLocalModel(b.ollama_name)} style={{ fontSize: 11, padding: '3px 8px' }}>Use</button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={brainDl.active}
+                          onClick={() => installBrain(b.id)}
+                          style={{ fontSize: 11, padding: '3px 8px', whiteSpace: 'nowrap' }}
+                        >
+                          {isDl ? `${brainDl.percent}%` : 'Download'}
+                        </button>
+                      )}
                     </div>
-                    {b.installed ? (
-                      b.active
-                        ? <span style={{ fontSize: 11, color: 'var(--accent)', fontWeight: 600 }}>Active</span>
-                        : <button type="button" onClick={() => pickLocalModel(b.ollama_name)} style={{ fontSize: 11, padding: '3px 8px' }}>Use</button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={brainDl.active}
-                        onClick={() => installBrain(b.id)}
-                        style={{ fontSize: 11, padding: '3px 8px', whiteSpace: 'nowrap' }}
-                      >
-                        {isDl ? `${brainDl.percent}%` : 'Download'}
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
             <small className="hint">Optional — skip if you prefer your own Ollama model.</small>
           </div>
         )}

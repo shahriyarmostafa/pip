@@ -57,28 +57,49 @@ fn shutdown_sidecar() {
 }
 
 /// Auto-launch bundled `pip-sidecar.exe` if port 17420 is not already serving.
-fn ensure_sidecar_started() {
+fn ensure_sidecar_started(app: &AppHandle) {
     let addr: SocketAddr = "127.0.0.1:17420".parse().unwrap();
     if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
         return;
     }
-    let Ok(exe_path) = std::env::current_exe() else { return };
-    let Some(exe_dir) = exe_path.parent() else { return };
-    let candidates = [
-        exe_dir.join("sidecar").join("pip-sidecar.exe"),
-        exe_dir.join("pip-sidecar.exe"),
-    ];
-    let Some(sidecar) = candidates.into_iter().find(|p| p.is_file()) else { return };
-    let mut cmd = std::process::Command::new(&sidecar);
-    if std::env::var_os("HF_HOME").is_none() {
-        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-            let hf = std::path::PathBuf::from(local_app).join("Pip").join("cache").join("hf");
-            cmd.env("HF_HOME", hf);
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("sidecar").join("pip-sidecar.exe"));
+        candidates.push(res_dir.join("pip-sidecar.exe"));
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("sidecar").join("pip-sidecar.exe"));
+            candidates.push(exe_dir.join("pip-sidecar.exe"));
         }
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    let Some(sidecar) = candidates.into_iter().find(|p| p.is_file()) else { return };
+    let mut cmd = std::process::Command::new(&sidecar);
+    let data_dir = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("Pip"));
+    if let Some(ref dir) = data_dir {
+        let _ = std::fs::create_dir_all(dir);
+        if std::env::var_os("HF_HOME").is_none() {
+            cmd.env("HF_HOME", dir.join("cache").join("hf"));
+        }
+        let log_path = dir.join("sidecar.log");
+        if let Ok(log_out) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let log_err = log_out.try_clone().ok();
+            cmd.stdout(std::process::Stdio::from(log_out));
+            if let Some(err_f) = log_err {
+                cmd.stderr(std::process::Stdio::from(err_f));
+            } else {
+                cmd.stderr(std::process::Stdio::null());
+            }
+        } else {
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+    } else {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    cmd.stdin(std::process::Stdio::null());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -260,7 +281,7 @@ fn main() {
                 }
             }
             watch_cursor(app.handle().clone());
-            ensure_sidecar_started();
+            ensure_sidecar_started(app.handle());
             native_capture::start_server();
             Ok(())
         })
